@@ -1,4 +1,8 @@
-import { beginPage, getDevIdentities, getMe, switchDevIdentity } from "./api.js";
+import {
+  beginPage, changePassword, currentPageSignal, getDevIdentities, getMe, loginWithPassword,
+  logout, setSessionExpiredHandler, switchDevIdentity,
+} from "./api.js";
+import { openAccountDialog, renderAdminUsersPage } from "./pages/admin_users.js";
 import { renderNewDrillPage, renderNewProjectPage } from "./pages/new_project.js";
 import { renderCheckpointsPage } from "./pages/checkpoints.js";
 import { renderAddendumPage } from "./pages/addendum.js";
@@ -14,6 +18,11 @@ const ctx = {
   me: null,
   devMode: false,
   identities: [],
+  onAdminAccessLost() {
+    ctx.me.is_tenant_admin = false;
+    renderTopbar();
+  },
+  onOwnPasswordReset: () => handleLogout(true),
 };
 
 let switching = false;
@@ -49,23 +58,71 @@ function renderTopbar() {
   }
   if (!bar) return;
 
+  let identity = '<span class="muted">未登录</span>';
   if (ctx.devMode) {
-    const curKey = ctx.identities.find((i) => i.user_id === ctx.me?.user_id)?.key || "";
-    const opts = [
-      `<option value="">-- 选择测试身份 --</option>`,
-      ...ctx.identities.map((i) => `<option value="${esc(i.key)}" ${i.key === curKey ? "selected" : ""}>${esc(i.label)}</option>`),
-    ].join("");
-    bar.innerHTML = `<span>当前身份</span><select id="devIdentitySelect">${opts}</select>`;
-    bar.querySelector("#devIdentitySelect")?.addEventListener("change", async (ev) => {
-      const key = ev.target.value;
-      if (!key) return;
-      await handleSwitchIdentity(key);
-    });
+    const curKey = ctx.identities.find(i => i.user_id === ctx.me?.user_id)?.key;
+    const opts = ctx.identities.map(i =>
+      `<option value="${esc(i.key)}" ${i.key === curKey ? "selected" : ""}>${esc(i.label)}</option>`
+    ).join("");
+    identity = `<label for="devIdentitySelect">当前身份</label>
+      <select id="devIdentitySelect"><option value="">${ctx.me && !curKey
+        ? esc(ctx.me.tenant_name + " · " + ctx.me.display_name) : "选择测试身份"}</option>${opts}</select>`;
   } else if (ctx.me) {
-    bar.innerHTML = `<span>${esc(ctx.me.tenant_name)} · ${esc(ctx.me.display_name)}</span>`;
-  } else {
-    bar.innerHTML = `<span class="muted">未登录</span>`;
+    identity = `<span>${esc(ctx.me.tenant_name)} · ${esc(ctx.me.display_name)}</span>`;
   }
+  bar.innerHTML = identity + (ctx.me ? `
+    ${ctx.me.is_tenant_admin ? '<a href="#/admin/users">企业账号管理</a>' : ""}
+    <button type="button" id="changePassword">修改密码</button>
+    <button type="button" id="logout">退出登录</button>` : "");
+  bar.querySelector("#devIdentitySelect")?.addEventListener("change", ev => {
+    if (ev.target.value) return handleSwitchIdentity(ev.target.value);
+  });
+  bar.querySelector("#changePassword")?.addEventListener("click", () => openAccountDialog({
+    title: "修改密码", mode: "change", signal: currentPageSignal(),
+    submit: changePassword, success: "密码已修改",
+  }));
+  bar.querySelector("#logout")?.addEventListener("click", () => handleLogout());
+}
+
+function clearSessionView() {
+  const signal = beginPage();
+  closeDialog();
+  document.querySelectorAll(".toast").forEach(el => el.remove());
+  ctx.me = null;
+  renderTopbar();
+  renderUnauthenticated(document.getElementById("app"), signal);
+}
+
+setSessionExpiredHandler(() => {
+  if (ctx.me && !switching) clearSessionView();
+});
+
+async function handleLogout(passwordReset = false) {
+  if (switching) return;
+  switching = true;
+  beginPage();
+  closeDialog();
+  document.getElementById("app").textContent = "正在退出登录…";
+  document.getElementById("identityBar").textContent = "";
+  try {
+    await logout();
+  } catch (err) {
+    if (!passwordReset && err.status !== 401) {
+      switching = false;
+      renderTopbar();
+      await route();
+      toast("退出未成功，请检查网络后重试");
+      return;
+    }
+  }
+  switching = false;
+  clearSessionView();
+  if (passwordReset) toast("密码已重置，该成员需重新登录");
+}
+
+function goToProjects() {
+  if (location.hash !== "#/projects") location.hash = "#/projects";
+  else return route();
 }
 
 async function handleSwitchIdentity(key) {
@@ -73,46 +130,76 @@ async function handleSwitchIdentity(key) {
   switching = true;
   beginPage();
   closeDialog();
-  document.querySelectorAll(".toast").forEach((el) => el.remove());
-  ctx.me = null;
+  document.querySelectorAll(".toast").forEach(el => el.remove());
   document.getElementById("app").textContent = "正在切换身份…";
   document.getElementById("identityBar").textContent = "";
   try {
+    // 邮箱登录的会话优先于测试身份，切换前先清除。
+    if (ctx.me) await logout();
+    ctx.me = null;
     const res = await switchDevIdentity(key);
     ctx.me = await getMe();
     toast(`已切换身份：${res.label}`);
   } catch (err) {
-    toast(err.detail || err.message || "切换身份失败");
+    toast(err.detail || "切换身份失败");
   } finally {
     switching = false;
     renderTopbar();
   }
-  if (location.hash !== "#/projects") location.hash = "#/projects";
-  else await route();
+  return goToProjects();
 }
 
-function renderUnauthenticated(root) {
-  if (!ctx.devMode) {
-    root.innerHTML = `
-      <div class="panel" style="max-width:540px;margin:40px auto">
-        <h2>需要登录后使用</h2>
-        <div class="hint" style="font-size:13px;margin-top:8px">当前服务按正式环境运行，请先完成登录后访问工作台。</div>
-      </div>
-    `;
-    return;
-  }
-  const btns = ctx.identities.map((i) =>
-    `<button type="button" data-pick-identity="${esc(i.key)}">${esc(i.label)}</button>`
-  ).join("");
-  root.innerHTML = `
-    <div class="panel" style="max-width:600px;margin:40px auto">
-      <h2>选择开发期测试身份</h2>
-      <div class="sub" style="margin-top:6px">本地开发模式：选择一个测试企业与人员进入工作台。</div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">${btns}</div>
-    </div>
-  `;
-  root.querySelectorAll("[data-pick-identity]").forEach((btn) => {
-    btn.addEventListener("click", () => handleSwitchIdentity(btn.getAttribute("data-pick-identity")));
+function renderUnauthenticated(root, signal) {
+  const formHtml = `<form id="loginForm" class="account-form" method="post" novalidate>
+    <label>邮箱<input type="email" name="email" autocomplete="username" placeholder="请输入邮箱" required></label>
+    <label>密码<input type="password" name="password" autocomplete="current-password" placeholder="请输入密码" required></label>
+    <div role="alert"></div>
+    <button type="submit" class="primary">登录</button>
+  </form>`;
+  root.innerHTML = ctx.devMode ? `
+    <section class="panel login-panel dev-login">
+      <h1>选择测试身份</h1>
+      <div class="stage-actions card-actions">${ctx.identities.map(i =>
+        `<button type="button" data-pick-identity="${esc(i.key)}">${esc(i.label)}</button>`
+      ).join("")}</div>
+      <details><summary>使用邮箱和密码登录</summary>${formHtml}</details>
+    </section>` : `
+    <section class="panel login-panel">
+      <h1>登录投标工作台</h1>
+      <div class="sub">请使用企业分配的账号登录</div>
+      ${formHtml}
+    </section>`;
+  root.querySelectorAll("[data-pick-identity]").forEach(btn => {
+    btn.addEventListener("click", () => handleSwitchIdentity(btn.dataset.pickIdentity));
+  });
+  const form = root.querySelector("#loginForm");
+  form.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    if (switching || signal.aborted) return;
+    const email = form.elements.email.value.trim(), password = form.elements.password.value;
+    const error = form.querySelector('[role="alert"]');
+    if (!email || !password.trim()) {
+      error.textContent = "请填写邮箱和密码";
+      return;
+    }
+    const button = form.querySelector("button");
+    switching = button.disabled = true;
+    button.textContent = "正在登录…";
+    error.textContent = "";
+    try {
+      const me = await loginWithPassword(email, password);
+      if (signal.aborted) return;
+      ctx.me = me;
+    } catch (err) {
+      if (!signal.aborted) error.textContent = err.detail || "登录失败，请重试";
+      return;
+    } finally {
+      switching = button.disabled = false;
+      button.textContent = "登录";
+    }
+    form.reset();
+    renderTopbar();
+    return goToProjects();
   });
 }
 
@@ -124,7 +211,7 @@ async function route() {
   if (!root) return;
 
   if (!ctx.me) {
-    renderUnauthenticated(root);
+    renderUnauthenticated(root, signal);
     return;
   }
 
@@ -132,6 +219,10 @@ async function route() {
   try {
     if (hash === "#/projects" || hash === "" || hash === "#/") {
       await renderProjectsPage(root);
+      return;
+    }
+    if (hash === "#/admin/users") {
+      await renderAdminUsersPage(root, ctx, signal);
       return;
     }
     if (hash === "#/new") {
@@ -159,9 +250,7 @@ async function route() {
   } catch (err) {
     if (signal.aborted) return;
     if (err.status === 401) {
-      ctx.me = null;
-      renderTopbar();
-      renderUnauthenticated(root);
+      clearSessionView();
       return;
     }
     root.innerHTML = `

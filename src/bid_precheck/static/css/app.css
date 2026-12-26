@@ -117,3 +117,24 @@ mark.quote-hit { color: var(--text); background: #ffe391; box-shadow: inset 0 -2
 #purgeButton { color: white; border-color: var(--red); background: var(--red); }
 #purgeButton:hover:not(:disabled) { filter: brightness(.9); }
 #memberError:not(:empty), #purgeError:not(:empty) { margin-top: 12px; }
+
+/* 登录与企业账号 */
+.topbar { min-height: 52px; height: auto; flex-wrap: wrap; padding-block: 8px; }
+.user-switch { min-width: 0; flex-wrap: wrap; overflow-wrap: anywhere; }
+.user-switch select { max-width: 100%; }
+.user-switch a, .dev-login summary { color: var(--primary); cursor: pointer; text-underline-offset: 3px; }
+.login-panel { max-width: 400px; margin: 9vh auto; padding: 30px; box-shadow: 0 6px 24px #18234b0a; }
+.dev-login { max-width: 620px; }
+.dev-login details { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.account-form { display: grid; gap: 16px; margin-top: 20px; }
+.account-form label { display: grid; gap: 6px; min-width: 0; }
+.account-form :is(input, select, button) { width: 100%; min-width: 0; min-height: 38px; }
+.account-form [role="alert"] { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.account-form [role="alert"]:empty { display: none; }
+#accountDialog [role="alert"]:not(:empty) { margin-top: 12px; }
+#createUser { grid-template-columns: repeat(auto-fit, minmax(min(154px, 100%), 1fr)); align-items: end; }
+#userList table { min-width: 740px; margin-top: 0; }
+@media (max-width: 840px) {
+  .topbar { position: static; gap: 8px; padding-inline: 12px; }
+  .user-switch { width: 100%; }
+}

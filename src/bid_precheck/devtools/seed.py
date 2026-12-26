@@ -1,21 +1,35 @@
 """把测试身份 JSON 写进库 / 从库里删掉。
 
 调用方传入超级用户连接（新租户按 Schema 由平台运营用超级用户开通，app_web 没有建租户的权限）。
-本模块自己不读任何密码，业务代码也不导入它。写入可重复执行：已存在的行跳过。
+本模块自己不读任何密码，业务代码也不导入它。重复执行时补齐演示账号角色和缺失的凭证。
 """
 
 from psycopg import Connection
 
 
-def seed(conn: Connection, data: dict) -> None:
+def seed(conn: Connection, data: dict, *, password_hash: str | None = None) -> None:
     with conn.transaction():
         for t in data["tenants"]:
             conn.execute("INSERT INTO app.tenants (id, name) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING", (t["id"], t["name"]))
         for u in data["users"]:
             conn.execute(
-                "INSERT INTO app.users (id, tenant_id, email, display_name) VALUES (%s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
-                (u["id"], u["tenant_id"], u.get("email"), u["display_name"]),
+                """INSERT INTO app.users AS existing (id, tenant_id, email, display_name, is_tenant_admin)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (id) DO UPDATE SET is_tenant_admin = excluded.is_tenant_admin
+                   WHERE existing.tenant_id = excluded.tenant_id AND existing.email = excluded.email
+                     AND existing.is_tenant_admin <> excluded.is_tenant_admin AND %s""",
+                (u["id"], u["tenant_id"], u.get("email"), u["display_name"],
+                 u.get("is_tenant_admin", False), "is_tenant_admin" in u),
             )
+            digest = u.get("password_hash", password_hash)
+            if u.get("email") and digest:
+                conn.execute(
+                    """INSERT INTO app.user_credentials (tenant_id, user_id, email_normalized, password_hash)
+                       SELECT tenant_id, id, lower(btrim(email)), %s FROM app.users
+                       WHERE tenant_id = %s AND id = %s AND email = %s
+                       ON CONFLICT (user_id) DO NOTHING""",
+                    (digest, u["tenant_id"], u["id"], u["email"]),
+                )
         for p in data["projects"]:
             conn.execute(
                 "INSERT INTO app.projects (id, tenant_id, name, created_by, bid_deadline) VALUES (%s, %s, %s, %s, %s) "
@@ -45,6 +59,7 @@ def unseed(conn: Connection, data: dict) -> None:
             "review_findings",
             "quote_items",
             "review_jobs",
+            "tender_jobs",
             "review_runs",
             "document_chunks",
             "document_pages",
@@ -56,6 +71,8 @@ def unseed(conn: Connection, data: dict) -> None:
             "document_batches",
             "project_members",
             "projects",
+            "user_sessions",
+            "user_credentials",
             "users",
         ):
             conn.execute(f"DELETE FROM app.{table} WHERE tenant_id = ANY(%s::uuid[])", (tenant_ids,))

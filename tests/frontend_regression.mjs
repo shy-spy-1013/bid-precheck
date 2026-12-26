@@ -45,6 +45,7 @@ test("切为乙后，即使甲的请求忽略取消并迟到，也不能显示�
   globalThis.fetch = async (url, opts) => {
     if (url === "/api/me") return response({ user_id: current });
     if (url === "/api/dev/identities") return response(["a", "b"].map(key => ({ key, label: key, user_id: key })));
+    if (url === "/api/auth/logout") return response({ ok: true });
     if (url === "/api/dev/switch") {
       current = JSON.parse(opts.body).key;
       return response({ label: current });
@@ -1233,4 +1234,319 @@ test("大写路由进入结果及设置，离开结果页取消其在途请求",
   await tick();
   assert.match(app.innerHTML, /项目成员与结标清理/);
   assert.doesNotMatch(app.innerHTML, /交标前检查结果/);
+});
+
+const adminMe = { tenant_name: "甲<公司>", user_id: "a", display_name: "甲", is_tenant_admin: true };
+const adminHash = "#/admin/users";
+const userPath = "/api/admin/users";
+const httpError = (status, detail) => new Response(JSON.stringify({ detail }), { status });
+
+function accountForm(names) {
+  const form = scope(["button", '[type="submit"]', '[type="button"]', '[role="alert"]']);
+  form.elements = Object.fromEntries(names.split(" ").map(name => [name, { value: "" }]));
+  form.fill = values => {
+    for (const [key, value] of Object.entries(values)) form.elements[key].value = value;
+  };
+  form.reset = () => Object.values(form.elements).forEach(field => { field.value = ""; });
+  form.submit = () => form.events.submit(submitEvent);
+  form.error = () => form.querySelector('[role="alert"]').textContent;
+  return form;
+}
+
+let accountCase = 0;
+async function accountFixture(t, { me = adminMe, hash = "#/projects", dev = false, handle } = {}) {
+  const previous = { window, document, location, fetch };
+  t.after(() => {
+    beginPage();
+    Object.assign(globalThis, previous);
+  });
+  const login = accountForm("email password"), create = accountForm("display_name email department role password");
+  const list = element(), root = element(), layer = element(), messages = [], calls = [];
+  const top = scope(["#devIdentitySelect", "#changePassword", "#logout"]);
+  root.querySelector = key => ({ "#createUser": create, "#loginForm": login, "#userList": list })[key] || null;
+  let dialog;
+  const nodes = { app: root, layer, identityBar: top, dialogMask: element() };
+  globalThis.document = {
+    ...previous.document,
+    body: { appendChild(el) { messages.push(el.textContent); } },
+    getElementById(id) {
+      if (id !== "accountDialog") return nodes[id] || null;
+      dialog = accountForm(layer.innerHTML.includes('name="oldPassword"')
+        ? "oldPassword newPassword confirmPassword" : "newPassword confirmPassword");
+      return dialog;
+    },
+  };
+  globalThis.window = element();
+  globalThis.location = { hash };
+  const users = [
+    { id: "a", display_name: "甲", status: "active", is_tenant_admin: true },
+    { id: "b", display_name: "<乙>", email: "b@example.org", department: "<商务>", status: "active", is_tenant_admin: false },
+  ];
+  let buttons;
+  list.querySelectorAll = () => {
+    buttons = Array.from(list.innerHTML.matchAll(/data-user="(\d+)" data-action="(\w+)"([^>]*)>([^<]+)/g),
+      ([, user, action, attrs, textContent]) => ({
+        ...element(), dataset: { user, action }, disabled: attrs.includes("disabled"), textContent,
+      }));
+    return buttons;
+  };
+  globalThis.fetch = async (url, opts) => {
+    const call = { url, method: opts.method, body: opts.body && JSON.parse(opts.body), signal: opts.signal };
+    calls.push(call);
+    const custom = handle?.(call);
+    if (custom) return custom;
+    if (url === "/api/me") return me ? response(me) : httpError(401, "请先登录");
+    if (url === "/api/dev/identities") return dev ? response([{ key: "a", label: "甲", user_id: "a" }]) : httpError(404);
+    if (url === "/api/projects") return response([]);
+    if (url === userPath && opts.method === "GET") return response(users);
+    return httpError(500, "未配置的请求");
+  };
+  await import(`../src/bid_precheck/static/js/main.js?account=${++accountCase}`);
+  await tick();
+  async function navigate(next) {
+    location.hash = next;
+    window.events.hashchange();
+    await tick();
+  }
+  return {
+    root, login, create, list, layer, messages, calls, navigate, top,
+    get dialog() { return dialog; },
+    control: id => top.querySelector("#" + id),
+    action: (id, action) => buttons.find(b => b.dataset.user === String(id) && b.dataset.action === action),
+    writes: () => calls.filter(call => call.method !== "GET"),
+  };
+}
+
+test("正式登录防重复提交，错误和锁定就地提示，成功进入项目并显示管理员入口", async t => {
+  const results = [httpError(401, "邮箱或密码错误"), httpError(429, "尝试次数过多，请稍后再试"), response(adminMe)];
+  const { root, top, login, writes } = await accountFixture(t, {
+    me: null, handle: ({ url }) => url === "/api/auth/login" && results.shift(),
+  });
+  assert.match(root.innerHTML, /<form[^>]+loginForm[\s\S]*type="email"[\s\S]*type="password"[\s\S]*登录/);
+  assert.doesNotMatch(top.innerHTML + root.innerHTML, /devIdentitySelect|测试身份/);
+  await login.submit();
+  assert.equal(writes().length, 0);
+  login.fill({ email: " a@example.org ", password: "invalid" });
+  const pending = login.submit();
+  assert.ok(login.querySelector("button").disabled);
+  await Promise.all([pending, login.submit()]);
+  assert.equal(writes().length, 1);
+  assert.equal(login.error(), "邮箱或密码错误");
+  await login.submit();
+  assert.match(login.error(), /尝试次数过多/);
+  login.fill({ password: "sample-login" });
+  await login.submit();
+  assert.deepEqual(writes().at(-1).body, { email: "a@example.org", password: "sample-login" });
+  assert.equal(writes().at(-1).method, "POST");
+  assert.match(root.innerHTML, /我的投标项目/);
+  assert.match(top.innerHTML, /甲&lt;公司&gt; · 甲[\s\S]*#\/admin\/users[\s\S]*企业账号管理[\s\S]*修改密码[\s\S]*退出登录/);
+});
+
+test("开发登录保留测试身份和折叠表单，邮箱登录后切换身份先退出原会话", async t => {
+  let current = null;
+  const f = await accountFixture(t, { me: null, dev: true, hash: adminHash, handle: ({ url }) => {
+    if (url === "/api/auth/login") return response({ ...adminMe, user_id: "b" });
+    if (url === "/api/auth/logout") return response({ ok: true });
+    if (url === "/api/dev/switch") { current = adminMe; return response({ label: "甲" }); }
+    if (url === "/api/me" && current) return response(current);
+  } });
+  assert.match(f.root.innerHTML, /data-pick-identity="a"[\s\S]*<details><summary>使用邮箱和密码登录/);
+  f.login.fill({ email: "b@example.org", password: "sample-login" });
+  await f.login.submit();
+  assert.equal(location.hash, "#/projects");
+  await f.navigate(location.hash);
+  assert.match(f.top.innerHTML, /devIdentitySelect[\s\S]*企业账号管理[\s\S]*修改密码[\s\S]*退出登录/);
+  await f.control("devIdentitySelect").events.change({ target: { value: "a" } });
+  assert.deepEqual(f.writes().map(c => c.url), ["/api/auth/login", "/api/auth/logout", "/api/dev/switch"]);
+  assert.match(f.top.innerHTML, /value="a" selected/);
+});
+
+test("普通成员及缺少管理员字段的旧账号均不能从地址栏访问企业账号", async t => {
+  for (const me of [{ user_id: "b", is_tenant_admin: false }, { user_id: "c" }]) {
+    await t.test(me.user_id, async child => {
+      const f = await accountFixture(child, { me });
+      assert.doesNotMatch(f.top.innerHTML, /企业账号管理/);
+      await f.navigate(adminHash);
+      assert.match(f.root.innerHTML, /仅企业管理员可访问此页面[\s\S]*#\/projects/);
+      assert.ok(!f.calls.some(c => c.url.startsWith(userPath)));
+    });
+  }
+});
+
+test("改密校验长度和一致性，原密码错误可重试，成功后关闭且提示不含密码", async t => {
+  let wrong = true;
+  const f = await accountFixture(t, { handle: ({ url }) => url === "/api/auth/change-password"
+    && (wrong ? httpError(400, "原密码错误") : response({ ok: true })) });
+  f.control("changePassword").events.click();
+  const d = f.dialog;
+  d.fill({ oldPassword: "sample-old", newPassword: "短", confirmPassword: "短" });
+  await d.submit();
+  assert.match(d.error(), /至少.*8/);
+  d.fill({ newPassword: "sample-new" });
+  await d.submit();
+  assert.match(d.error(), /不一致/);
+  assert.equal(f.writes().length, 0);
+  d.fill({ confirmPassword: "sample-new" });
+  await d.submit();
+  assert.equal(d.error(), "原密码错误");
+  assert.doesNotMatch(f.layer.innerHTML, /sample-/);
+  wrong = false;
+  await d.submit();
+  assert.deepEqual(f.writes().at(-1).body, { old_password: "sample-old", new_password: "sample-new" });
+  assert.equal(f.layer.innerHTML, "");
+  assert.deepEqual(f.messages, ["密码已修改"]);
+});
+
+test("退出登录中止在途请求、关闭弹窗，后续导航仍需登录", async t => {
+  const f = await accountFixture(t, { handle: ({ url }) => url === "/api/auth/logout" && response({ ok: true }) });
+  f.control("changePassword").events.click();
+  const project = f.calls.at(-1);
+  await f.control("logout").events.click();
+  assert.equal(f.writes()[0].method, "POST");
+  assert.equal(f.writes()[0].url, "/api/auth/logout");
+  assert.ok(project.signal.aborted);
+  assert.equal(f.layer.innerHTML, "");
+  assert.doesNotMatch(f.top.innerHTML, /企业账号管理|修改密码|退出登录/);
+  await f.navigate(adminHash);
+  assert.match(f.root.innerHTML, /loginForm/);
+  assert.ok(!f.calls.some(c => c.url === userPath));
+});
+
+test("新增成员校验与防双击，邮箱冲突后可重试并清空表单、刷新列表", async t => {
+  let duplicate = true;
+  const f = await accountFixture(t, { hash: adminHash, handle: ({ url, method }) =>
+    url === userPath && method === "POST" && (duplicate ? httpError(409, "该邮箱已被注册") : response({ id: "c" })) });
+  assert.match(f.list.innerHTML, /我<\/span>[\s\S]*disabled title="不能停用当前登录账号"[\s\S]*&lt;乙&gt;[\s\S]*&lt;商务&gt;/);
+  const form = f.create;
+  form.fill({ display_name: " 丙 ", email: "c@example.org", role: "admin", password: "短" });
+  await form.submit();
+  assert.equal(f.writes().length, 0);
+  form.fill({ password: "sample-first" });
+  await form.submit();
+  assert.equal(form.error(), "该邮箱已被注册");
+  duplicate = false;
+  await Promise.all([form.submit(), form.submit()]);
+  assert.equal(f.writes().length, 2);
+  assert.deepEqual(f.writes()[1].body, {
+    display_name: "丙", email: "c@example.org", department: null, is_tenant_admin: true, password: "sample-first",
+  });
+  assert.equal(form.elements.password.value, "");
+  assert.equal(f.calls.filter(c => c.url === userPath && c.method === "GET").length, 2);
+  assert.deepEqual(f.messages, ["已新增成员"]);
+});
+
+test("角色和停用操作需确认，最后一位管理员冲突不关闭弹窗，重置密码需一致", async t => {
+  const f = await accountFixture(t, { hash: adminHash, handle: ({ url, method }) => {
+    if (url === userPath + "/a") return httpError(409, "企业至少要保留一位在职管理员");
+    if (method !== "GET") return response({ ok: true });
+  } });
+  assert.ok(f.action(0, "status").disabled);
+  f.action(0, "role").events.click();
+  assert.equal(f.writes().length, 0);
+  await f.dialog.submit();
+  assert.match(f.dialog.error(), /保留一位在职管理员/);
+  assert.match(f.layer.innerHTML, /转为普通成员/);
+  f.dialog.querySelector('[type="button"]').events.click();
+  for (const [action, body] of [["role", { is_tenant_admin: true }], ["status", { status: "disabled" }]]) {
+    const count = f.writes().length;
+    f.action(1, action).events.click();
+    assert.match(f.layer.innerHTML, /&lt;乙&gt;/);
+    assert.equal(f.writes().length, count);
+    await f.dialog.submit();
+    const last = f.writes().at(-1);
+    assert.equal(last.method, "PATCH");
+    assert.equal(last.url, userPath + "/b");
+    assert.deepEqual(last.body, body);
+  }
+  f.action(1, "reset").events.click();
+  assert.doesNotMatch(f.layer.innerHTML, /原密码/);
+  f.dialog.fill({ newPassword: "sample-reset", confirmPassword: "sample-other" });
+  await f.dialog.submit();
+  assert.match(f.dialog.error(), /不一致/);
+  assert.equal(f.writes().length, 3);
+  f.dialog.fill({ confirmPassword: "sample-reset" });
+  await f.dialog.submit();
+  assert.equal(f.writes().at(-1).url, userPath + "/b/reset-password");
+  assert.deepEqual(f.writes().at(-1).body, { new_password: "sample-reset" });
+  assert.equal(f.messages.at(-1), "密码已重置，该成员需重新登录");
+});
+
+test("管理操作返回 403 时撤下入口和成员数据，返回 401 时回到登录", async t => {
+  for (const status of [403, 401]) {
+    await t.test(String(status), async child => {
+      const f = await accountFixture(child, { hash: adminHash, handle: ({ method }) =>
+        method === "PATCH" && httpError(status, "权限已变化") });
+      f.action(1, "role").events.click();
+      await f.dialog.submit();
+      assert.equal(f.layer.innerHTML, "");
+      assert.doesNotMatch(f.top.innerHTML, /企业账号管理/);
+      assert.doesNotMatch(f.root.innerHTML, /createUser|userList/);
+      assert.match(f.root.innerHTML, status === 403 ? /仅企业管理员可访问此页面/ : /loginForm/);
+    });
+  }
+});
+
+test("离开企业账号页中止请求，忽略取消的迟到响应也不能改写新页面", async t => {
+  let release;
+  const f = await accountFixture(t, { hash: adminHash, handle: ({ url }) => url === userPath &&
+    new Promise(resolve => { release = () => resolve(httpError(403, "已失去权限")); }) });
+  const request = f.calls.at(-1);
+  assert.equal(request.url, userPath);
+  await f.navigate("#/projects");
+  assert.ok(request.signal.aborted);
+  release();
+  await tick();
+  assert.match(f.root.innerHTML, /我的投标项目/);
+  assert.match(f.top.innerHTML, /企业账号管理/);
+});
+
+test("管理员转为普通成员后立即移除入口，不再请求成员列表", async t => {
+  const f = await accountFixture(t, { hash: adminHash, handle: ({ method }) =>
+    method === "PATCH" && response({ id: "a", is_tenant_admin: false }) });
+  f.action(0, "role").events.click();
+  assert.match(f.layer.innerHTML, /你将无法再管理企业账号/);
+  await f.dialog.submit();
+  assert.deepEqual(f.writes()[0].body, { is_tenant_admin: false });
+  assert.match(f.root.innerHTML, /仅企业管理员可访问此页面/);
+  assert.doesNotMatch(f.top.innerHTML, /企业账号管理/);
+  await f.navigate("#/projects");
+  await f.navigate(adminHash);
+  assert.equal(f.calls.filter(c => c.url === userPath).length, 1);
+});
+
+test("管理员重置当前账号密码后清除会话并回到登录表单", async t => {
+  const f = await accountFixture(t, { hash: adminHash, handle: ({ method }) => method === "POST" && response({ ok: true }) });
+  f.action(0, "reset").events.click();
+  f.dialog.fill({ newPassword: "sample-reset", confirmPassword: "sample-reset" });
+  await f.dialog.submit();
+  assert.deepEqual(f.writes().map(c => c.url), [userPath + "/a/reset-password", "/api/auth/logout"]);
+  assert.match(f.root.innerHTML, /loginForm/);
+  assert.equal(f.layer.innerHTML, "");
+  assert.deepEqual(f.messages, ["密码已重置，该成员需重新登录"]);
+});
+
+test("切换身份后迟到的管理写请求返回 401 不影响新会话", async t => {
+  let release, switched = false;
+  const f = await accountFixture(t, { dev: true, hash: adminHash, handle: ({ method, url }) => {
+    if (method === "PATCH") return new Promise(resolve => { release = () => resolve(httpError(401, "请先登录")); });
+    if (url === "/api/auth/logout") return response({ ok: true });
+    if (url === "/api/dev/identities") return response([{ key: "b", label: "乙", user_id: "b" }]);
+    if (url === "/api/dev/switch") {
+      switched = true;
+      return response({ label: "乙" });
+    }
+    if (switched && url === "/api/me") return response({ user_id: "b", is_tenant_admin: false });
+  } });
+  f.action(1, "status").events.click();
+  const pending = f.dialog.submit();
+  const change = f.writes()[0];
+  await f.control("devIdentitySelect").events.change({ target: { value: "b" } });
+  await f.navigate(location.hash);
+  assert.ok(change.signal.aborted);
+  release();
+  await pending;
+  assert.match(f.root.innerHTML, /我的投标项目/);
+  assert.match(f.top.innerHTML, /value="b" selected[\s\S]*退出登录/);
+  assert.doesNotMatch(f.top.innerHTML, /企业账号管理/);
+  assert.doesNotMatch(f.root.innerHTML, /loginForm/);
 });

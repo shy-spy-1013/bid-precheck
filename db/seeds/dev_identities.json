@@ -5,9 +5,9 @@
     {"id": "db000000-0000-0000-0000-000000000000", "name": "B 公司（测试）"}
   ],
   "users": [
-    {"key": "a_tech", "id": "da000000-0000-0000-0000-000000000011", "tenant_id": "da000000-0000-0000-0000-000000000000", "display_name": "技术·王工", "email": "a-tech@example.test"},
-    {"key": "a_biz", "id": "da000000-0000-0000-0000-000000000012", "tenant_id": "da000000-0000-0000-0000-000000000000", "display_name": "商务·赵经理", "email": "a-biz@example.test"},
-    {"key": "b_admin", "id": "db000000-0000-0000-0000-000000000011", "tenant_id": "db000000-0000-0000-0000-000000000000", "display_name": "管理员·周总", "email": "b-admin@example.test"}
+    {"key": "a_tech", "id": "da000000-0000-0000-0000-000000000011", "tenant_id": "da000000-0000-0000-0000-000000000000", "display_name": "技术·王工", "email": "a-tech@example.test", "is_tenant_admin": false},
+    {"key": "a_biz", "id": "da000000-0000-0000-0000-000000000012", "tenant_id": "da000000-0000-0000-0000-000000000000", "display_name": "商务·赵经理", "email": "a-biz@example.test", "is_tenant_admin": true},
+    {"key": "b_admin", "id": "db000000-0000-0000-0000-000000000011", "tenant_id": "db000000-0000-0000-0000-000000000000", "display_name": "管理员·周总", "email": "b-admin@example.test", "is_tenant_admin": true}
   ],
   "projects": [
     {"id": "da000000-0000-0000-0000-000000000021", "tenant_id": "da000000-0000-0000-0000-000000000000", "name": "某市政务云扩容项目（测试）", "created_by": "da000000-0000-0000-0000-000000000012", "bid_deadline": "2027-01-15T09:30:00+08:00"},

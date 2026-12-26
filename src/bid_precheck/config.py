@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from psycopg.conninfo import make_conninfo
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import BeforeValidator, Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     # 开发期切换身份：只允许在 app_env=dev 时打开，否则拒绝启动（见 app.check_startup_safety）
     dev_identity_switch: bool = False
     dev_identities_file: Path = REPO_ROOT / "db" / "seeds" / "dev_identities.json"
+
+    session_cookie_secure: bool = False
+    session_ttl_seconds: int = Field(default=7 * 24 * 3600, ge=300, le=30 * 24 * 3600)
+    auth_max_failed_attempts: int = Field(default=5, ge=3, le=20)
+    auth_lockout_minutes: int = Field(default=15, ge=1, le=1440)
 
     db_host: str = "127.0.0.1"
     db_port: int = 5432
@@ -136,6 +141,11 @@ class Settings(BaseSettings):
         if self.worker_retry_max_delay_seconds > 3600.0:
             raise ValueError("worker_retry_max_delay_seconds 不能超过 3600 秒")
         return self
+
+    @field_validator("session_cookie_secure", "session_ttl_seconds", mode="before")
+    @classmethod
+    def _empty_session_setting(cls, value, info: ValidationInfo):
+        return cls.model_fields[info.field_name].default if value == "" else value
 
     def web_conninfo(self) -> str:
         if not (self.app_web_password and self.app_web_password.strip()):

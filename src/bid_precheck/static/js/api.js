@@ -34,6 +34,12 @@ function extractErrorDetail(payload, status, traceId) {
 
 export const currentPageSignal = () => pageRequests.signal;
 
+// 表单、轮询和上传也可能在路由加载完成后遇到会话失效。
+let onSessionExpired;
+export function setSessionExpiredHandler(handler) {
+  onSessionExpired = handler;
+}
+
 async function apiFetch(method, path, body, signal = currentPageSignal(), fileFormat = null) {
   signal.throwIfAborted();
   const opts = {
@@ -72,6 +78,10 @@ async function apiFetch(method, path, body, signal = currentPageSignal(), fileFo
     }
   }
   if (!res.ok) {
+    if (res.status === 401 && path !== "/api/auth/login") {
+      onSessionExpired?.();
+      signal.throwIfAborted();
+    }
     throw new ApiError(res.status, extractErrorDetail(payload, res.status, traceId), traceId);
   }
   return payload;
@@ -99,6 +109,8 @@ export function uploadDocument(batchId, file, onProgress) {
     };
 
     xhr.onload = () => {
+      if (!signal.aborted && xhr.status === 401) onSessionExpired?.();
+      if (signal.aborted) return reject(signal.reason);
       const traceId = xhr.getResponseHeader("X-Trace-Id");
       let payload = null;
       if (xhr.responseText) {
@@ -128,6 +140,17 @@ export function uploadDocument(batchId, file, onProgress) {
 
 // ---------- 身份与开发期切换 ----------
 export const getMe = () => apiFetch("GET", "/api/me");
+export const loginWithPassword = (email, password) =>
+  apiFetch("POST", "/api/auth/login", { email, password });
+export const logout = () => apiFetch("POST", "/api/auth/logout");
+export const changePassword = (oldPassword, newPassword) =>
+  apiFetch("POST", "/api/auth/change-password", { old_password: oldPassword, new_password: newPassword });
+export const listAdminUsers = signal => apiFetch("GET", "/api/admin/users", undefined, signal);
+export const createAdminUser = (body, signal) => apiFetch("POST", "/api/admin/users", body, signal);
+export const updateAdminUser = (userId, body, signal) =>
+  apiFetch("PATCH", `/api/admin/users/${encodeURIComponent(userId)}`, body, signal);
+export const resetAdminUserPassword = (userId, newPassword, signal) =>
+  apiFetch("POST", `/api/admin/users/${encodeURIComponent(userId)}/reset-password`, { new_password: newPassword }, signal);
 export const getDevIdentities = () => apiFetch("GET", "/api/dev/identities");
 export const switchDevIdentity = (key) => apiFetch("POST", "/api/dev/switch", { key });
 export const seedDevCheckpointSet = (projectId, body = { locked: false, with_ceiling: false }) =>

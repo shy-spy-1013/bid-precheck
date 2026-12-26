@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import Settings
 from .db import Database
-from .routes import addendum, dev, documents, project_admin, projects, review_findings, review_runs, stage1
+from .routes import addendum, auth, dev, documents, project_admin, projects, review_findings, review_runs, stage1
 from .storage import ObjectStorage
 from .tracing import log_sanitized_error, setup_trace_logging, span
 
@@ -60,8 +60,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if error["loc"] == ("body", "addendum_seq"):
                 return JSONResponse({"detail": "招标变更序号请填 1 到 2147483647 之间的整数"}, status_code=422)
         module = getattr(request.scope.get("endpoint"), "__module__", None)
-        if module in (stage1.__name__, addendum.__name__, review_findings.__name__, project_admin.__name__):
+        if module in (auth.__name__, stage1.__name__, addendum.__name__, review_findings.__name__, project_admin.__name__):
             messages = {
+                "email": "请填写有效的邮箱地址",
+                "password": "请填写密码",
+                "old_password": "请填写原密码",
+                "new_password": "请填写新密码",
+                "display_name": "请填写姓名",
+                "department": "请核对部门名称",
+                "status": "请选择有效的账号状态",
+                "is_tenant_admin": "请选择是否为企业管理员",
                 "format": "请选择 Markdown 或 Word 格式",
                 "expected_version": "请刷新问题后再处理" if module == review_findings.__name__ else "请刷新要点后再修改",
                 "disposition": "请选择有效的处理方式",
@@ -109,6 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def health() -> dict:
         return {"ok": db.ping(), "env": settings.app_env}
 
+    app.include_router(auth.router)
     app.include_router(projects.router)
     app.include_router(documents.router)
     app.include_router(review_runs.router)

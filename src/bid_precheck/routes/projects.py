@@ -15,12 +15,7 @@ PROJECT_COLUMNS = "p.id, p.name, p.is_drill, p.bid_deadline, p.purged_at, p.crea
 
 @router.get("/me")
 def me(identity: Identity = Depends(current_identity)) -> dict:
-    return {
-        "tenant_id": identity.tenant_id,
-        "tenant_name": identity.tenant_name,
-        "user_id": identity.user_id,
-        "display_name": identity.display_name,
-    }
+    return identity.public_info()
 
 
 @router.get("/projects")

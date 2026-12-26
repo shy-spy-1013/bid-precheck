@@ -34,6 +34,12 @@ class Database:
         self.pool.close()
 
     @contextmanager
+    def auth_tx(self) -> Iterator[Connection]:
+        """仅用于按邮箱或令牌定位身份，不预设租户。"""
+        with span("db.auth_tx"), self.pool.connection() as conn, conn.transaction():
+            yield conn
+
+    @contextmanager
     def tenant_tx(self, tenant_id: UUID) -> Iterator[Connection]:
         with span("db.tenant_tx", tenant_id=tenant_id):
             with self.pool.connection() as conn:
