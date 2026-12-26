@@ -1,0 +1,1575 @@
+"""交标前检查与招标拆解共用后台槽位。分别回收过期任务，交替领活。
+解析和模型请求在事务外执行，心跳续租，写回前核对租约。
+"""
+
+from __future__ import annotations
+
+if __name__ == "__main__":
+    # 避免 `python -m bid_precheck.worker` 以 __main__ 跑起来后，被 pdf_parser 二次导入生成两套类对象
+    from bid_precheck.worker import main
+
+    main()
+    raise SystemExit(0)
+
+import hashlib
+import logging
+import os
+import signal
+import socket
+import threading
+from collections import OrderedDict
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from typing import Callable, Literal, Protocol
+from uuid import UUID
+
+from psycopg import Connection, Error as PsycopgError
+from psycopg.types.json import Jsonb
+
+from .config import Settings
+from .db import Database
+from .llm_client import (
+    ModelClient, ModelError, ModelOutputError, OpenAICompatibleEmbeddingClient, OpenAICompatibleModelClient,
+)
+from .page_errors import public_page_error
+from .tracing import log_sanitized_error, setup_trace_logging, span
+
+logger = logging.getLogger(__name__)
+
+CHECK_FAILED_REASON = "系统未完成核查，请人工核对"
+
+
+class PageFastFail(Exception):
+    """单页解析不可恢复失败（如坏页）：页面标 fast_fail，任务本身记 succeeded，不拖累其他页。"""
+
+    def __init__(self, reason: str, *, parse_route: Literal["native", "vlm"] | None = None,
+                 cost_cny: Decimal = Decimal(0)) -> None:
+        self.cost_cny = cost_cny
+        super().__init__(reason)
+        self.reason = reason.strip() or "页面解析失败"
+        self.parse_route = parse_route
+
+
+class JobPermanentError(Exception):
+    """业务明确不可重试的错误：直接判任务 failed 并生成对应兜底记录。"""
+
+
+class WorkerPoolError(RuntimeError):
+    """后台 Worker 线程池有线程异常或提前退出。"""
+
+
+@dataclass(frozen=True)
+class ParsedPageResult:
+    parse_route: Literal["native", "vlm"]
+    page_content_sha256: str
+    extracted_text: str | None = None
+    bbox_index_json: list | None = None
+    cost_cny: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True)
+class QuoteItemDraft:
+    lot_code: str = "DEFAULT"
+    source_table_type: Literal["bid_summary", "price_breakdown"] = "bid_summary"
+    row_type: Literal["detail", "subtotal", "lot_total", "grand_total"] = "grand_total"
+    bid_doc_id: UUID | None = None
+    page_no: int = 1
+    row_no: int | None = None
+    item_name: str | None = None
+    unit_price: Decimal | None = None
+    quantity: Decimal | None = None
+    line_total: Decimal | None = None
+    amount_in_words: str | None = None
+    confidence: Decimal | None = None
+    extract_status: Literal["ok", "low_confidence", "failed"] = "ok"
+
+
+@dataclass(frozen=True)
+class FindingDraft:
+    finding_type: Literal["compliance_gap", "quote_math", "ceiling_exceed", "fast_fail", "check_failed"]
+    level: Literal["red", "yellow", "need_human"]
+    diff_reason: str | None = None
+    checkpoint_id: UUID | None = None
+    checkpoint_lineage_id: UUID | None = None
+    checkpoint_snapshot_text: str | None = None
+    evidence_refs_json: list[dict] = field(default_factory=list)
+    base_fingerprint: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckpointReviewResult:
+    findings: list[FindingDraft]
+    cost_cny: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True)
+class QuoteReviewResult:
+    items: list[QuoteItemDraft]
+    findings: list[FindingDraft]
+    cost_cny: Decimal = Decimal(0)
+
+
+@dataclass
+class JobContext:
+    tenant_id: UUID
+    run_id: UUID
+    job_id: UUID
+    job_type: str
+    target_id: UUID
+    attempt_count: int
+    max_attempts: int
+    bid_batch_id: UUID
+    checkpoint_set_id: UUID
+    is_drill: bool
+    cancel_event: threading.Event
+    lease_lost_event: threading.Event
+    page: dict | None = None
+    checkpoint: dict | None = None
+    has_ceiling_limit: bool = False
+    project_id: UUID | None = None
+    cost_cny: Decimal = Decimal(0)
+    prepared_pages: list[tuple[UUID, int, list]] = field(default_factory=list, repr=False)
+
+    def should_stop(self) -> bool:
+        return self.cancel_event.is_set() or self.lease_lost_event.is_set()
+
+
+class PageParseContext(Protocol):
+    """拆解和交标前检查共用的单页解析输入。"""
+
+    tenant_id: UUID
+    page: dict | None
+
+    def should_stop(self) -> bool: ...
+
+
+def fake_parse_page(ctx: PageParseContext) -> ParsedPageResult:
+    """F3 假解析处理器：产出确定性指纹，不调 PDFium/模型（F4 替换此处）。"""
+    assert ctx.page is not None
+    digest = hashlib.sha256(f"stub:{ctx.page['document_id']}:{ctx.page['page_no']}".encode("utf-8")).hexdigest()
+    return ParsedPageResult(
+        parse_route="native",
+        page_content_sha256=digest,
+        extracted_text="",
+        bbox_index_json=[],
+    )
+
+
+def fake_check_checkpoint(ctx: JobContext) -> list[FindingDraft]:
+    """F3 假要点核查处理器：不调模型，返回空问题列表。"""
+    return []
+
+
+def fake_check_quotes(ctx: JobContext) -> tuple[list[QuoteItemDraft], list[FindingDraft]]:
+    """F3 假报价核查处理器：有限价配置时诚实报系统未完成核查，不编造假报价金额。"""
+    if ctx.has_ceiling_limit:
+        return (
+            [],
+            [
+                FindingDraft(
+                    finding_type="check_failed",
+                    level="red",
+                    diff_reason=f"{CHECK_FAILED_REASON}（地基阶段尚未接入报价提取）",
+                )
+            ],
+        )
+    return ([], [])
+
+
+@dataclass
+class JobHandlers:
+    parse_page: Callable[[PageParseContext], ParsedPageResult] = fake_parse_page
+    check_checkpoint: Callable[[JobContext], list[FindingDraft] | CheckpointReviewResult] = fake_check_checkpoint
+    check_quotes: Callable[[JobContext], tuple[list[QuoteItemDraft], list[FindingDraft]] | QuoteReviewResult] = fake_check_quotes
+    prepare_run: Callable[[JobContext], None] | None = None
+
+
+def default_worker_id(suffix: str | None = None) -> str:
+    base = f"{socket.gethostname()}-{os.getpid()}"
+    return f"{base}-{suffix}" if suffix else base
+
+
+class ReviewWorker:
+    """单工作槽位的任务执行器，支持单步 run_once() 确定性测试与长驻 run_forever()。"""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        worker_id: str | None = None,
+        lease_seconds: int = 300,
+        heartbeat_seconds: float = 60.0,
+        retry_base_delay: float = 0.0,
+        retry_max_delay: float = 30.0,
+        handlers: JobHandlers | None = None,
+        tender_model_client: ModelClient | None = None,
+    ) -> None:
+        if not worker_id or not worker_id.strip():
+            worker_id = default_worker_id()
+        if not (10 <= lease_seconds <= 3600):
+            raise ValueError(f"worker_lease_seconds 必须在 10 到 3600 之间，实际为 {lease_seconds}")
+        if heartbeat_seconds <= 0 or heartbeat_seconds >= lease_seconds / 2:
+            raise ValueError("worker_heartbeat_seconds 必须大于 0 且小于租约时长的一半")
+        if not (0.0 <= retry_base_delay <= retry_max_delay <= 3600.0):
+            raise ValueError("retry_base_delay / retry_max_delay 必须满足 0 <= base <= max <= 3600")
+
+        self.db = db
+        self.worker_id = worker_id.strip()
+        self.lease_seconds = lease_seconds
+        self.heartbeat_seconds = heartbeat_seconds
+        self.retry_base_delay = retry_base_delay
+        self.retry_max_delay = retry_max_delay
+        self.handlers = handlers or JobHandlers()
+
+        self.tender_model_client = tender_model_client
+        self._tender_first = False
+
+    def run_once(self) -> bool:
+        """两队列均检查过期任务，每次最多新领一条，下次优先另一队列。"""
+        reaped = self._reap_one()
+        with self.db.pool.connection() as conn:
+            expired = conn.execute("SELECT * FROM app.reap_one_expired_tender_job()").fetchone()
+        for tender in (self._tender_first, not self._tender_first):
+            if tender:
+                with self.db.pool.connection() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM app.dequeue_tender_job(%s, %s)", (self.worker_id, self.lease_seconds)
+                    ).fetchone()
+                if not row:
+                    continue
+                from .tender_worker import TenderExecution
+
+                self._tender_first = False
+                TenderExecution(self, row["tenant_id"], row["job_id"]).run()
+            else:
+                claimed = self._dequeue_one()
+                if claimed is None:
+                    continue
+                self._tender_first = True
+                job_id, tenant_id = claimed
+                self._execute_claimed_job(tenant_id, job_id)
+            return True
+        return reaped or expired is not None
+
+    def run_forever(
+        self,
+        stop_event: threading.Event,
+        *,
+        poll_interval: float = 0.5,
+        error_backoff: float | None = None,
+    ) -> None:
+        backoff = min(1.0, max(0.1, poll_interval)) if error_backoff is None else max(0.05, error_backoff)
+        while not stop_event.is_set():
+            try:
+                did_work = self.run_once()
+            except Exception as exc:
+                log_sanitized_error(logger, f"Worker 主循环异常 worker_id={self.worker_id}", "worker-loop", exc)
+                stop_event.wait(backoff)
+                continue
+            if not did_work:
+                stop_event.wait(poll_interval)
+
+    def _reap_one(self) -> bool:
+        with self.db.pool.connection() as conn:
+            with conn.transaction():
+                row = conn.execute("SELECT job_id, tenant_id FROM app.reap_one_expired_review_job()").fetchone()
+                if row is None:
+                    return False
+                job_id: UUID = row["job_id"]
+                tenant_id: UUID = row["tenant_id"]
+                with span("worker.reap_expired", worker_id=self.worker_id, tenant_id=tenant_id, job_id=job_id) as reap_span:
+                    conn.execute("SELECT pg_catalog.set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+                    try:
+                        with conn.transaction():  # SAVEPOINT：收尾失败时不回滚外层 reap 已判的 failed
+                            self._reconcile_failed_job_in_tx(conn, tenant_id, job_id)
+                    except Exception as exc:
+                        log_sanitized_error(
+                            logger, f"超时回收收尾异常 job_id={job_id}", reap_span.trace_id, exc
+                        )
+                        reap_span.set(reap_fallback_failed=True)
+                        self._fail_run_for_job_in_tx(conn, tenant_id, job_id)
+                return True
+
+    def _dequeue_one(self) -> tuple[UUID, UUID] | None:
+        with self.db.pool.connection() as conn:
+            with conn.transaction():
+                row = conn.execute(
+                    "SELECT job_id, tenant_id FROM app.dequeue_review_job(%s, %s)",
+                    (self.worker_id, self.lease_seconds),
+                ).fetchone()
+                if row is None:
+                    return None
+                return row["job_id"], row["tenant_id"]
+
+    def _execute_claimed_job(self, tenant_id: UUID, job_id: UUID) -> None:
+        with span("worker.job", worker_id=self.worker_id, tenant_id=tenant_id, job_id=job_id) as root_span:
+            try:
+                ctx = self._prepare_job_tx(tenant_id, job_id, root_span)
+            except Exception as exc:
+                log_sanitized_error(logger, f"任务准备异常 job_id={job_id}", root_span.trace_id, exc)
+                self._record_prepare_failure_tx(tenant_id, job_id, exc, root_span)
+                return
+            if ctx is None:
+                return
+
+            result: object = None
+            failure: BaseException | None = None
+            stop_hb = threading.Event()
+            hb_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(ctx, stop_hb),
+                name=f"hb-{self.worker_id}",
+                daemon=True,
+            )
+            hb_thread.start()
+            try:
+                if ctx.job_type == "prepare_run":
+                    self.handlers.prepare_run(ctx)
+                elif ctx.job_type == "parse_page":
+                    result = self.handlers.parse_page(ctx)
+                elif ctx.job_type == "check_checkpoint":
+                    result = self.handlers.check_checkpoint(ctx)
+                elif ctx.job_type == "check_quotes":
+                    result = self.handlers.check_quotes(ctx)
+                else:
+                    raise JobPermanentError(f"未知的任务类型：{ctx.job_type}")
+                if isinstance(result, (ParsedPageResult, CheckpointReviewResult, QuoteReviewResult)):
+                    ctx.cost_cny = result.cost_cny
+            except Exception as exc:
+                if isinstance(exc, (ModelOutputError, PageFastFail)):
+                    ctx.cost_cny += exc.cost_cny
+                failure = exc
+                if not isinstance(exc, PageFastFail):
+                    log_sanitized_error(logger, f"任务执行异常 job_id={job_id}", root_span.trace_id, exc)
+            finally:
+                stop_hb.set()
+                hb_thread.join(timeout=max(2.0, self.heartbeat_seconds + 1.0))
+
+            self._finalize_job_tx(ctx, result, failure, root_span)
+
+    def _prepare_job_tx(self, tenant_id: UUID, job_id: UUID, root_span) -> JobContext | None:
+        with self.db.tenant_tx(tenant_id) as conn:
+            job = conn.execute(
+                """
+                SELECT id, run_id, job_type, target_id, status, attempt_count, max_attempts, worker_id
+                  FROM app.review_jobs
+                 WHERE tenant_id = %s AND id = %s
+                   FOR UPDATE
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+            if job is None or job["status"] != "leased" or job["worker_id"] != self.worker_id:
+                root_span.set(lease_lost=True)
+                return None
+
+            root_span.set(run_id=job["run_id"], job_type=job["job_type"], attempt=job["attempt_count"])
+
+            run = conn.execute(
+                """
+                SELECT id, project_id, is_drill, checkpoint_set_id, bid_batch_id, status, cancel_requested_at
+                  FROM app.review_runs
+                 WHERE tenant_id = %s AND id = %s
+                   FOR UPDATE
+                """,
+                (tenant_id, job["run_id"]),
+            ).fetchone()
+            if run["status"] in ("completed", "cancelled", "failed"):
+                self._close_job_for_terminal_run_in_tx(
+                    conn, tenant_id, run, job_id, job["job_type"], job["target_id"]
+                )
+                return None
+
+            if run["cancel_requested_at"] is not None:
+                self._cancel_job_and_maybe_run_in_tx(conn, tenant_id, run, job_id, job["job_type"], job["target_id"])
+                root_span.set(cancelled=True)
+                return None
+
+            if run["status"] == "queued":
+                run = conn.execute(
+                    """
+                    UPDATE app.review_runs
+                       SET status = 'running', started_at = now()
+                     WHERE tenant_id = %s AND id = %s
+                    RETURNING id, project_id, is_drill, checkpoint_set_id, bid_batch_id, status, cancel_requested_at
+                    """,
+                    (tenant_id, run["id"]),
+                ).fetchone()
+
+            if job["job_type"] == "prepare_run" and self.handlers.prepare_run is None:
+                self._run_prepare_in_tx(conn, tenant_id, run, job_id)
+                return None
+
+            page_info: dict | None = None
+            cp_info: dict | None = None
+            has_ceiling_limit = False
+
+            if job["job_type"] == "parse_page":
+                page_info = conn.execute(
+                    """
+                    SELECT dp.id, dp.document_id, dp.page_no, dp.parse_status,
+                           d.file_name, d.storage_path, d.sha256
+                      FROM app.document_pages dp
+                      JOIN app.documents d ON d.tenant_id = dp.tenant_id AND d.id = dp.document_id
+                     WHERE dp.tenant_id = %s AND dp.id = %s
+                       FOR UPDATE OF dp
+                    """,
+                    (tenant_id, job["target_id"]),
+                ).fetchone()
+                if page_info["parse_status"] == "pending":
+                    conn.execute(
+                        "UPDATE app.document_pages SET parse_status = 'parsing' WHERE tenant_id = %s AND id = %s",
+                        (tenant_id, page_info["id"]),
+                    )
+            elif job["job_type"] == "check_checkpoint":
+                cp_info = conn.execute(
+                    """
+                    SELECT id, lineage_id, code, category, severity, summary, content_hash, source_refs_json,
+                           structured_spec_json
+                      FROM app.checkpoints
+                     WHERE tenant_id = %s AND id = %s
+                    """,
+                    (tenant_id, job["target_id"]),
+                ).fetchone()
+            elif job["job_type"] == "check_quotes":
+                has_ceiling_limit = (
+                    conn.execute(
+                        "SELECT 1 FROM app.tender_lot_limits "
+                        "WHERE tenant_id = %s AND checkpoint_set_id = %s "
+                        "AND COALESCE(max_ceiling_price, budget_amount) IS NOT NULL LIMIT 1",
+                        (tenant_id, run["checkpoint_set_id"]),
+                    ).fetchone()
+                    is not None
+                )
+
+            return JobContext(
+                tenant_id=tenant_id,
+                run_id=run["id"],
+                job_id=job_id,
+                job_type=job["job_type"],
+                target_id=job["target_id"],
+                attempt_count=job["attempt_count"],
+                max_attempts=job["max_attempts"],
+                bid_batch_id=run["bid_batch_id"],
+                checkpoint_set_id=run["checkpoint_set_id"],
+                is_drill=run["is_drill"],
+                cancel_event=threading.Event(),
+                lease_lost_event=threading.Event(),
+                page=page_info,
+                checkpoint=cp_info,
+                has_ceiling_limit=has_ceiling_limit,
+                project_id=run["project_id"],
+            )
+
+    def _run_prepare_in_tx(self, conn: Connection, tenant_id: UUID, run: dict, prepare_job_id: UUID) -> None:
+        # 1. 为投标批次内所有 PDF 的每一页补齐 document_pages 记录
+        conn.execute(
+            """
+            INSERT INTO app.document_pages (tenant_id, document_id, page_no)
+            SELECT %s, d.id, gs
+              FROM app.documents d
+              CROSS JOIN LATERAL generate_series(1, d.page_count) AS gs
+             WHERE d.tenant_id = %s AND d.batch_id = %s
+            ON CONFLICT (tenant_id, document_id, page_no) DO NOTHING
+            """,
+            (tenant_id, tenant_id, run["bid_batch_id"]),
+        )
+        # 2. 若上一次检查留下 parsing 或 fast_fail 状态页，重置为 pending 重新解析（已 ok 页跳过）
+        conn.execute(
+            """
+            UPDATE app.document_pages dp
+               SET parse_status = 'pending',
+                   parse_route = NULL,
+                   error_message = NULL
+              FROM app.documents d
+             WHERE d.tenant_id = dp.tenant_id AND d.id = dp.document_id
+               AND dp.tenant_id = %s AND d.batch_id = %s AND dp.parse_status IN ('parsing', 'fast_fail')
+            """,
+            (tenant_id, run["bid_batch_id"]),
+        )
+        # 3. 为未到终态的页建立 parse_page 任务
+        conn.execute(
+            """
+            INSERT INTO app.review_jobs (tenant_id, run_id, job_type, target_id)
+            SELECT %s, %s, 'parse_page', dp.id
+              FROM app.document_pages dp
+              JOIN app.documents d ON d.tenant_id = dp.tenant_id AND d.id = dp.document_id
+             WHERE dp.tenant_id = %s AND d.batch_id = %s AND dp.parse_status NOT IN ('ok', 'fast_fail')
+             ORDER BY d.uploaded_at, d.id, dp.page_no
+            ON CONFLICT (tenant_id, run_id, job_type, target_id) DO NOTHING
+            """,
+            (tenant_id, run["id"], tenant_id, run["bid_batch_id"]),
+        )
+        conn.execute(
+            "UPDATE app.review_jobs SET status = 'succeeded' WHERE tenant_id = %s AND id = %s",
+            (tenant_id, prepare_job_id),
+        )
+        self._advance_or_finalize_run_in_tx(conn, tenant_id, run)
+
+    def _heartbeat_loop(self, ctx: JobContext, stop_hb: threading.Event) -> None:
+        while not stop_hb.wait(self.heartbeat_seconds):
+            try:
+                with self.db.tenant_tx(ctx.tenant_id) as conn:
+                    renewed = conn.execute(
+                        """
+                        UPDATE app.review_jobs
+                           SET heartbeat_at = now(),
+                               lease_expires_at = now() + make_interval(secs => %s)
+                         WHERE tenant_id = %s AND id = %s
+                           AND status = 'leased' AND worker_id = %s AND attempt_count = %s
+                        RETURNING id
+                        """,
+                        (self.lease_seconds, ctx.tenant_id, ctx.job_id, self.worker_id, ctx.attempt_count),
+                    ).fetchone()
+                    if renewed is None:
+                        ctx.lease_lost_event.set()
+                        return
+                    run_row = conn.execute(
+                        "SELECT cancel_requested_at FROM app.review_runs WHERE tenant_id = %s AND id = %s",
+                        (ctx.tenant_id, ctx.run_id),
+                    ).fetchone()
+                    if run_row is not None and run_row["cancel_requested_at"] is not None:
+                        ctx.cancel_event.set()
+            except Exception as exc:
+                log_sanitized_error(logger, f"心跳续租异常 job_id={ctx.job_id}", "heartbeat", exc)
+
+    def _finalize_job_tx(
+        self,
+        ctx: JobContext,
+        result: object,
+        failure: BaseException | None,
+        root_span,
+    ) -> None:
+        if failure is None:
+            try:
+                self._commit_success_tx(ctx, result, root_span)
+            except Exception as exc:
+                log_sanitized_error(logger, f"任务结果写回被拒 job_id={ctx.job_id}", root_span.trace_id, exc)
+                self._record_failure_tx(ctx, exc, root_span, from_writeback=True)
+            return
+
+        if isinstance(failure, PageFastFail) and ctx.job_type == "parse_page":
+            try:
+                self._commit_page_fast_fail_tx(ctx, failure, root_span)
+            except Exception as exc:
+                log_sanitized_error(logger, f"坏页状态写回被拒 job_id={ctx.job_id}", root_span.trace_id, exc)
+                self._record_failure_tx(ctx, exc, root_span, from_writeback=True)
+            return
+
+        self._record_failure_tx(ctx, failure, root_span, from_writeback=False)
+
+    def _lock_job_and_run_for_finalize(
+        self, conn: Connection, tenant_id: UUID, job_id: UUID, expected_attempt: int | None, root_span,
+        *, cost_cny: Decimal = Decimal(0),
+    ) -> tuple[dict, dict] | None:
+        job = conn.execute(
+            """
+            SELECT id, run_id, job_type, target_id, status, worker_id, attempt_count, max_attempts
+              FROM app.review_jobs
+             WHERE tenant_id = %s AND id = %s
+               FOR UPDATE
+            """,
+            (tenant_id, job_id),
+        ).fetchone()
+        if (
+            job is None
+            or job["status"] != "leased"
+            or job["worker_id"] != self.worker_id
+            or (expected_attempt is not None and job["attempt_count"] != expected_attempt)
+        ):
+            root_span.set(lease_lost=True)
+            return None
+
+        run = conn.execute(
+            """
+            SELECT id, project_id, is_drill, checkpoint_set_id, bid_batch_id, status, cancel_requested_at
+              FROM app.review_runs
+             WHERE tenant_id = %s AND id = %s
+               FOR UPDATE
+            """,
+            (tenant_id, job["run_id"]),
+        ).fetchone()
+        if run is None:
+            return None
+        if run["status"] in ("completed", "cancelled", "failed"):
+            self._close_job_for_terminal_run_in_tx(
+                conn, tenant_id, run, job["id"], job["job_type"], job["target_id"]
+            )
+            return None
+        # 在租约和轮次校验后统一结算，包括已发出请求后才收到取消的情况。
+        self._charge(conn, tenant_id, run["id"], cost_cny)
+        if run["cancel_requested_at"] is not None:
+            self._cancel_job_and_maybe_run_in_tx(
+                conn, tenant_id, run, job["id"], job["job_type"], job["target_id"]
+            )
+            root_span.set(cancelled=True)
+            return None
+        return job, run
+
+    @staticmethod
+    def _charge(conn, tenant_id, run_id, amount):
+        if amount:
+            conn.execute(
+                "UPDATE app.review_runs SET cost_cny=COALESCE(cost_cny,0)+%s "
+                "WHERE tenant_id=%s AND id=%s", (amount, tenant_id, run_id),
+            )
+
+    def _commit_success_tx(self, ctx: JobContext, result: object, root_span) -> None:
+        with self.db.tenant_tx(ctx.tenant_id) as conn:
+            locked = self._lock_job_and_run_for_finalize(
+                conn, ctx.tenant_id, ctx.job_id, ctx.attempt_count, root_span, cost_cny=ctx.cost_cny,
+            )
+            if locked is None:
+                return
+            _job, run = locked
+            self._save_job_result_in_tx(conn, ctx, result)
+            if ctx.prepared_pages:
+                from .retrieval import write_page_chunks
+
+                for doc_id, page_no, chunks in ctx.prepared_pages:
+                    write_page_chunks(conn, tenant_id=ctx.tenant_id, project_id=ctx.project_id,
+                                      document_id=doc_id, page_no=page_no, chunks=chunks)
+            if ctx.job_type == "prepare_run":
+                self._run_prepare_in_tx(conn, ctx.tenant_id, run, ctx.job_id)
+                return
+            conn.execute(
+                "UPDATE app.review_jobs SET status = 'succeeded', error_message = NULL WHERE tenant_id = %s AND id = %s",
+                (ctx.tenant_id, ctx.job_id),
+            )
+            self._advance_or_finalize_run_in_tx(conn, ctx.tenant_id, run)
+
+    def _commit_page_fast_fail_tx(self, ctx: JobContext, failure: PageFastFail, root_span) -> None:
+        with self.db.tenant_tx(ctx.tenant_id) as conn:
+            locked = self._lock_job_and_run_for_finalize(
+                conn, ctx.tenant_id, ctx.job_id, ctx.attempt_count, root_span, cost_cny=ctx.cost_cny,
+            )
+            if locked is None:
+                return
+            _job, run = locked
+            conn.execute(
+                """
+                UPDATE app.document_pages
+                   SET parse_status = 'fast_fail',
+                       parse_route = %s,
+                       extracted_text = NULL,
+                       bbox_index_json = NULL,
+                       page_content_sha256 = NULL,
+                       error_message = %s
+                 WHERE tenant_id = %s AND id = %s
+                """,
+                (failure.parse_route, public_page_error(failure.reason), ctx.tenant_id, ctx.target_id),
+            )
+            conn.execute(
+                "UPDATE app.review_jobs SET status = 'succeeded', error_message = NULL WHERE tenant_id = %s AND id = %s",
+                (ctx.tenant_id, ctx.job_id),
+            )
+            root_span.set(page_fast_fail=True)
+            self._advance_or_finalize_run_in_tx(conn, ctx.tenant_id, run)
+
+    def _record_failure_tx(
+        self,
+        ctx: JobContext,
+        failure: BaseException,
+        root_span,
+        *,
+        from_writeback: bool,
+    ) -> None:
+        self._apply_failure_tx(
+            ctx.tenant_id,
+            ctx.job_id,
+            ctx.attempt_count,
+            failure,
+            root_span,
+            from_writeback=from_writeback,
+            cost_cny=ctx.cost_cny,
+        )
+
+    def _record_prepare_failure_tx(
+        self,
+        tenant_id: UUID,
+        job_id: UUID,
+        failure: BaseException,
+        root_span,
+    ) -> None:
+        self._apply_failure_tx(
+            tenant_id,
+            job_id,
+            None,
+            failure,
+            root_span,
+            from_writeback=False,
+        )
+
+    def _apply_failure_tx(
+        self,
+        tenant_id: UUID,
+        job_id: UUID,
+        expected_attempt: int | None,
+        failure: BaseException,
+        root_span,
+        *,
+        from_writeback: bool,
+        cost_cny: Decimal = Decimal(0),
+    ) -> None:
+        with self.db.tenant_tx(tenant_id) as conn:
+            locked = self._lock_job_and_run_for_finalize(
+                conn, tenant_id, job_id, expected_attempt, root_span, cost_cny=cost_cny,
+            )
+            if locked is None:
+                return
+            job, _run = locked
+            if isinstance(failure, JobPermanentError):
+                err_msg = str(failure).strip() or type(failure).__name__
+            elif from_writeback:
+                if isinstance(failure, PsycopgError):
+                    err_msg = f"写回结果被数据库拒绝（{type(failure).__name__}）"
+                else:
+                    err_msg = f"写回结果未通过校验（{type(failure).__name__}）"
+            else:
+                err_msg = f"任务执行异常（{type(failure).__name__}）"
+
+            if not isinstance(failure, JobPermanentError) and job["attempt_count"] < job["max_attempts"]:
+                if job["job_type"] == "parse_page":
+                    conn.execute(
+                        "UPDATE app.document_pages SET parse_status = 'pending' "
+                        "WHERE tenant_id = %s AND id = %s AND parse_status = 'parsing'",
+                        (tenant_id, job["target_id"]),
+                    )
+                delay = (
+                    min(self.retry_max_delay, self.retry_base_delay * (2 ** max(0, job["attempt_count"] - 1)))
+                    if self.retry_base_delay > 0
+                    else 0.0
+                )
+                conn.execute(
+                    """
+                    UPDATE app.review_jobs
+                       SET status = 'pending',
+                           worker_id = NULL,
+                           lease_expires_at = NULL,
+                           available_at = now() + make_interval(secs => %s),
+                           error_message = %s
+                     WHERE tenant_id = %s AND id = %s
+                    """,
+                    (delay, err_msg, tenant_id, job_id),
+                )
+                root_span.set(requeued=True, retry_delay_seconds=delay)
+                return
+
+            conn.execute(
+                "UPDATE app.review_jobs SET status = 'failed', error_message = %s WHERE tenant_id = %s AND id = %s",
+                (err_msg, tenant_id, job_id),
+            )
+            try:
+                with conn.transaction():  # SAVEPOINT：收尾被数据库拒收时保留任务 failed，兜底结束整轮检查
+                    self._reconcile_failed_job_in_tx(conn, tenant_id, job_id)
+            except Exception as rec_exc:
+                log_sanitized_error(
+                    logger, f"失败任务收尾异常 job_id={job_id}", root_span.trace_id, rec_exc
+                )
+                root_span.set(reconcile_fallback_failed=True)
+                self._fail_run_for_job_in_tx(conn, tenant_id, job_id)
+
+    @staticmethod
+    def _validate_quotes_in_tx(
+        conn: Connection, ctx: JobContext, items: list[QuoteItemDraft], findings: list[FindingDraft]
+    ) -> list[str]:
+        from .quote_engine import resolve_lot_codes
+
+        # 在报价任务自己的事务内兜底，不能让最后提交的要点任务替它承担失败。
+        limits = conn.execute(
+            "SELECT lot_code FROM app.tender_lot_limits WHERE tenant_id = %s "
+            "AND checkpoint_set_id = %s AND COALESCE(max_ceiling_price, budget_amount) IS NOT NULL",
+            (ctx.tenant_id, ctx.checkpoint_set_id),
+        ).fetchall()
+        codes, limits_by_code = resolve_lot_codes(items, limits)
+        missing = set(limits_by_code)
+        docs = {r["id"]: r["page_count"] for r in conn.execute(
+            "SELECT id, page_count FROM app.documents WHERE tenant_id = %s AND batch_id = %s",
+            (ctx.tenant_id, ctx.bid_batch_id),
+        )}
+        failed_total = False
+        for item, code in zip(items, codes, strict=True):
+            if not 1 <= item.page_no <= docs.get(item.bid_doc_id, 0):
+                raise ValueError("报价来源不在本轮文件的有效页内")
+            if item.row_type not in ("grand_total", "lot_total"):
+                continue
+            if item.extract_status != "ok":
+                failed_total = True
+                continue
+            # 大写原文和明细汇总都不能替代开标一览表的可比较金额。
+            if item.line_total is None or not Decimal(item.line_total).is_finite():
+                raise ValueError("总价标为提取成功但缺少有效金额")
+            if item.source_table_type == "bid_summary":
+                missing.discard(code)
+        if (failed_total or missing) and not any(
+            f.checkpoint_id is None and f.finding_type == "check_failed" and f.level == "red"
+            for f in findings
+        ):
+            raise ValueError("报价总价提取未成功但缺少红灯系统未完成核查问题")
+        return codes
+
+    def _save_job_result_in_tx(self, conn: Connection, ctx: JobContext, result: object) -> None:
+        if ctx.job_type == "parse_page":
+            assert isinstance(result, ParsedPageResult)
+            bbox = None if result.parse_route == "vlm" else Jsonb(result.bbox_index_json or [])
+            conn.execute(
+                """
+                UPDATE app.document_pages
+                   SET parse_status = 'ok',
+                       parse_route = %s,
+                       page_content_sha256 = %s,
+                       extracted_text = %s,
+                       bbox_index_json = %s,
+                       error_message = NULL
+                 WHERE tenant_id = %s AND id = %s
+                """,
+                (
+                    result.parse_route,
+                    result.page_content_sha256,
+                    result.extracted_text,
+                    bbox,
+                    ctx.tenant_id,
+                    ctx.target_id,
+                ),
+            )
+        elif ctx.job_type == "check_checkpoint":
+            if isinstance(result, CheckpointReviewResult):
+                result = result.findings
+            assert isinstance(result, list)
+            self._insert_findings_in_tx(conn, ctx.tenant_id, ctx.run_id, result)
+        elif ctx.job_type == "check_quotes":
+            if isinstance(result, QuoteReviewResult):
+                result = (result.items, result.findings)
+            assert isinstance(result, tuple) and len(result) == 2
+            items, findings = result
+            for item in items:
+                assert isinstance(item, QuoteItemDraft)
+            for f in findings:
+                assert isinstance(f, FindingDraft)
+            codes = self._validate_quotes_in_tx(conn, ctx, items, findings)
+            for item, code in zip(items, codes, strict=True):
+                conn.execute(
+                    """
+                    INSERT INTO app.quote_items
+                           (tenant_id, run_id, lot_code, source_table_type, row_type, bid_doc_id, page_no,
+                            row_no, item_name, unit_price, quantity, line_total, amount_in_words,
+                            confidence, extract_status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        ctx.tenant_id,
+                        ctx.run_id,
+                        code,
+                        item.source_table_type,
+                        item.row_type,
+                        item.bid_doc_id,
+                        item.page_no,
+                        item.row_no,
+                        item.item_name,
+                        item.unit_price,
+                        item.quantity,
+                        item.line_total,
+                        item.amount_in_words,
+                        item.confidence,
+                        item.extract_status,
+                    ),
+                )
+            self._insert_findings_in_tx(conn, ctx.tenant_id, ctx.run_id, findings)
+
+    def _insert_findings_in_tx(
+        self, conn: Connection, tenant_id: UUID, run_id: UUID, findings: list[FindingDraft]
+    ) -> None:
+        for f in findings:
+            assert isinstance(f, FindingDraft)
+            conn.execute(
+                """
+                INSERT INTO app.review_findings
+                       (tenant_id, run_id, checkpoint_id, checkpoint_lineage_id, checkpoint_snapshot_text,
+                        finding_type, level, diff_reason, evidence_refs_json, base_fingerprint)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    tenant_id,
+                    run_id,
+                    f.checkpoint_id,
+                    f.checkpoint_lineage_id,
+                    f.checkpoint_snapshot_text,
+                    f.finding_type,
+                    f.level,
+                    f.diff_reason,
+                    Jsonb(f.evidence_refs_json),
+                    f.base_fingerprint,
+                ),
+            )
+
+    def _close_job_for_terminal_run_in_tx(
+        self,
+        conn: Connection,
+        tenant_id: UUID,
+        run: dict,
+        job_id: UUID,
+        job_type: str,
+        target_id: UUID,
+    ) -> None:
+        if job_type == "parse_page":
+            conn.execute(
+                "UPDATE app.document_pages SET parse_status = 'pending' "
+                "WHERE tenant_id = %s AND id = %s AND parse_status = 'parsing'",
+                (tenant_id, target_id),
+            )
+        if run["status"] == "cancelled":
+            conn.execute(
+                "UPDATE app.review_jobs SET status = 'cancelled' "
+                "WHERE tenant_id = %s AND id = %s AND status IN ('pending', 'leased')",
+                (tenant_id, job_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE app.review_jobs SET status = 'failed', error_message = '所属检查已结束，停止未完成任务' "
+                "WHERE tenant_id = %s AND id = %s AND status = 'leased'",
+                (tenant_id, job_id),
+            )
+
+    def _fail_run_for_job_in_tx(self, conn: Connection, tenant_id: UUID, job_id: UUID) -> None:
+        job = conn.execute(
+            "SELECT run_id, job_type, target_id FROM app.review_jobs WHERE tenant_id = %s AND id = %s",
+            (tenant_id, job_id),
+        ).fetchone()
+        if job is None:
+            return
+        if job["job_type"] == "parse_page":
+            conn.execute(
+                "UPDATE app.document_pages SET parse_status = 'pending' "
+                "WHERE tenant_id = %s AND id = %s AND parse_status = 'parsing'",
+                (tenant_id, job["target_id"]),
+            )
+        run = conn.execute(
+            "SELECT id, status FROM app.review_runs WHERE tenant_id = %s AND id = %s FOR UPDATE",
+            (tenant_id, job["run_id"]),
+        ).fetchone()
+        if run is None:
+            return
+        if run["status"] in ("queued", "running"):
+            conn.execute(
+                "UPDATE app.review_runs SET status = 'failed', finished_at = now() "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, run["id"]),
+            )
+        pending_rows = conn.execute(
+            """
+            UPDATE app.review_jobs
+               SET status = 'leased',
+                   worker_id = %s,
+                   lease_expires_at = now(),
+                   heartbeat_at = now()
+             WHERE tenant_id = %s AND run_id = %s AND status = 'pending'
+            RETURNING id
+            """,
+            (self.worker_id, tenant_id, run["id"]),
+        ).fetchall()
+        if pending_rows:
+            pending_ids = [r["id"] for r in pending_rows]
+            conn.execute(
+                "UPDATE app.review_jobs SET status = 'failed', error_message = '所属检查异常终止' "
+                "WHERE tenant_id = %s AND id = ANY(%s)",
+                (tenant_id, pending_ids),
+            )
+
+    def _cancel_job_and_maybe_run_in_tx(
+        self,
+        conn: Connection,
+        tenant_id: UUID,
+        run: dict,
+        job_id: UUID,
+        job_type: str,
+        target_id: UUID,
+    ) -> None:
+        if job_type == "parse_page":
+            conn.execute(
+                "UPDATE app.document_pages SET parse_status = 'pending' "
+                "WHERE tenant_id = %s AND id = %s AND parse_status = 'parsing'",
+                (tenant_id, target_id),
+            )
+        conn.execute(
+            "UPDATE app.review_jobs SET status = 'cancelled' WHERE tenant_id = %s AND id = %s AND status IN ('pending', 'leased')",
+            (tenant_id, job_id),
+        )
+        self._cancel_pending_and_close_if_idle_in_tx(conn, tenant_id, run["id"])
+
+    def _cancel_pending_and_close_if_idle_in_tx(self, conn: Connection, tenant_id: UUID, run_id: UUID) -> None:
+        conn.execute(
+            "UPDATE app.review_jobs SET status = 'cancelled' "
+            "WHERE tenant_id = %s AND run_id = %s AND status = 'pending'",
+            (tenant_id, run_id),
+        )
+        active = conn.execute(
+            "SELECT count(*) AS n FROM app.review_jobs "
+            "WHERE tenant_id = %s AND run_id = %s AND status IN ('pending', 'leased')",
+            (tenant_id, run_id),
+        ).fetchone()["n"]
+        if active == 0:
+            conn.execute(
+                "UPDATE app.review_runs SET status = 'cancelled', finished_at = now() "
+                "WHERE tenant_id = %s AND id = %s AND status IN ('queued', 'running')",
+                (tenant_id, run_id),
+            )
+
+    def _reconcile_failed_job_in_tx(self, conn: Connection, tenant_id: UUID, job_id: UUID) -> None:
+        job = conn.execute(
+            "SELECT id, run_id, job_type, target_id, error_message FROM app.review_jobs WHERE tenant_id = %s AND id = %s",
+            (tenant_id, job_id),
+        ).fetchone()
+        if job is None:
+            return
+
+        run = conn.execute(
+            """
+            SELECT id, project_id, is_drill, checkpoint_set_id, bid_batch_id, status, cancel_requested_at
+              FROM app.review_runs
+             WHERE tenant_id = %s AND id = %s
+               FOR UPDATE
+            """,
+            (tenant_id, job["run_id"]),
+        ).fetchone()
+        if run is None or run["status"] in ("completed", "cancelled", "failed"):
+            return
+
+        if run["cancel_requested_at"] is not None:
+            self._cancel_pending_and_close_if_idle_in_tx(conn, tenant_id, run["id"])
+            return
+
+        if job["job_type"] == "prepare_run":
+            conn.execute(
+                "UPDATE app.review_runs SET status = 'failed', finished_at = now() "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, run["id"]),
+            )
+            return
+
+        if run["status"] == "queued":
+            run = conn.execute(
+                """
+                UPDATE app.review_runs
+                   SET status = 'running', started_at = now()
+                 WHERE tenant_id = %s AND id = %s
+                RETURNING id, project_id, is_drill, checkpoint_set_id, bid_batch_id, status, cancel_requested_at
+                """,
+                (tenant_id, run["id"]),
+            ).fetchone()
+
+        if job["job_type"] == "parse_page":
+            conn.execute(
+                """
+                UPDATE app.document_pages
+                   SET parse_status = 'fast_fail',
+                       extracted_text = NULL,
+                       bbox_index_json = NULL,
+                       page_content_sha256 = NULL,
+                       error_message = %s
+                 WHERE tenant_id = %s AND id = %s AND parse_status NOT IN ('ok', 'fast_fail')
+                """,
+                (public_page_error(job["error_message"] or "页面解析失败"), tenant_id, job["target_id"]),
+            )
+        elif job["job_type"] == "check_checkpoint":
+            cp = conn.execute(
+                "SELECT id, lineage_id, severity, summary FROM app.checkpoints WHERE tenant_id = %s AND id = %s",
+                (tenant_id, job["target_id"]),
+            ).fetchone()
+            if cp is not None:
+                level = "red" if cp["severity"] == "red" else "need_human"
+                conn.execute(
+                    """
+                    INSERT INTO app.review_findings
+                           (tenant_id, run_id, checkpoint_id, checkpoint_lineage_id, checkpoint_snapshot_text,
+                            finding_type, level, diff_reason)
+                    SELECT %s, %s, %s, %s, %s, 'check_failed', %s, %s
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM app.review_findings
+                        WHERE tenant_id = %s AND run_id = %s AND checkpoint_id = %s AND finding_type = 'check_failed'
+                     )
+                    """,
+                    (
+                        tenant_id,
+                        run["id"],
+                        cp["id"],
+                        cp["lineage_id"],
+                        cp["summary"],
+                        level,
+                        CHECK_FAILED_REASON,
+                        tenant_id,
+                        run["id"],
+                        cp["id"],
+                    ),
+                )
+        elif job["job_type"] == "check_quotes":
+            conn.execute(
+                """
+                INSERT INTO app.review_findings
+                       (tenant_id, run_id, checkpoint_id, checkpoint_lineage_id,
+                        finding_type, level, diff_reason)
+                SELECT %s, %s, NULL, NULL, 'check_failed', 'red', %s
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM app.review_findings
+                    WHERE tenant_id = %s AND run_id = %s AND checkpoint_id IS NULL
+                      AND finding_type = 'check_failed' AND level = 'red'
+                 )
+                """,
+                (tenant_id, run["id"], CHECK_FAILED_REASON, tenant_id, run["id"]),
+            )
+
+        self._advance_or_finalize_run_in_tx(conn, tenant_id, run)
+
+    def _advance_or_finalize_run_in_tx(self, conn: Connection, tenant_id: UUID, run: dict) -> None:
+        if run["status"] in ("completed", "cancelled", "failed"):
+            return
+        if run["cancel_requested_at"] is not None:
+            self._cancel_pending_and_close_if_idle_in_tx(conn, tenant_id, run["id"])
+            return
+
+        # 仅在两个阶段的边界检查整批完整性，避免每写完一页都扫描整批文件。
+        active = conn.execute(
+            "SELECT 1 FROM app.review_jobs WHERE tenant_id = %s AND run_id = %s "
+            "AND status IN ('pending', 'leased') LIMIT 1",
+            (tenant_id, run["id"]),
+        ).fetchone()
+        if active:
+            return
+        # 页码按文件唯一且为正。逐文件核对上下界、总行数、终态，越界页不能顶替缺页。
+        integrity = conn.execute(
+            """
+            SELECT bool_and(pages.complete) AS complete,
+                   EXISTS (SELECT 1 FROM app.checkpoints
+                            WHERE tenant_id = %s AND checkpoint_set_id = %s
+                              AND status <> 'deprecated') AS has_checkpoints
+              FROM (
+                  SELECT count(dp.id) = d.page_count
+                     AND max(dp.page_no) = d.page_count
+                     AND bool_and(dp.parse_status IN ('ok', 'fast_fail')) AS complete
+                    FROM app.documents d
+                    LEFT JOIN app.document_pages dp
+                      ON dp.tenant_id = d.tenant_id AND dp.document_id = d.id
+                   WHERE d.tenant_id = %s AND d.batch_id = %s
+                   GROUP BY d.id, d.page_count
+              ) AS pages
+            """,
+            (tenant_id, run["checkpoint_set_id"], tenant_id, run["bid_batch_id"]),
+        ).fetchone()
+        if not integrity["complete"] or not integrity["has_checkpoints"]:
+            # 已经无任务可推动进度，不能保持 running，也不能误报完成。
+            logger.error("检查缺少完整页面或有效要点 run_id=%s", run["id"])
+            conn.execute(
+                "UPDATE app.review_runs SET status = 'failed', finished_at = now() "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, run["id"]),
+            )
+            return
+
+        has_quotes_job = conn.execute(
+            "SELECT 1 FROM app.review_jobs WHERE tenant_id = %s AND run_id = %s AND job_type = 'check_quotes'",
+            (tenant_id, run["id"]),
+        ).fetchone()
+        if not has_quotes_job:
+            conn.execute(
+                """
+                INSERT INTO app.review_jobs (tenant_id, run_id, job_type, target_id)
+                SELECT %s, %s, 'check_checkpoint', c.id
+                  FROM app.checkpoints c
+                 WHERE c.tenant_id = %s AND c.checkpoint_set_id = %s AND c.status <> 'deprecated'
+                 ORDER BY c.code, c.id
+                ON CONFLICT (tenant_id, run_id, job_type, target_id) DO NOTHING
+                """,
+                (tenant_id, run["id"], tenant_id, run["checkpoint_set_id"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO app.review_jobs (tenant_id, run_id, job_type, target_id)
+                VALUES (%s, %s, 'check_quotes', %s)
+                ON CONFLICT (tenant_id, run_id, job_type, target_id) DO NOTHING
+                """,
+                (tenant_id, run["id"], run["bid_batch_id"]),
+            )
+            return
+
+        # 数据库完成触发器继续做最后一道校验。
+        conn.execute(
+            "UPDATE app.review_runs SET status = 'completed', finished_at = now() "
+            "WHERE tenant_id = %s AND id = %s",
+            (tenant_id, run["id"]),
+        )
+
+
+def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_client=None,
+                         embedding_client=None) -> JobHandlers:
+    from .bm25_retrieval import BM25BidIndex, chunk_bid_pages_contextual
+    from .pdf_parser import make_native_parse_handler
+    from .quote_engine import extract_and_evaluate_quotes
+    from .retrieval import TOKENIZER_VERSION, prepare_page_chunks, retrieve_vector_pages
+    from .stage3_reviewer import (
+        build_manual_checklist_findings, check_expired_certificates, compute_base_fingerprint,
+        review_single_checkpoint, skip_retrieval,
+    )
+    from .stage3_segment_scan import fuse_three_way, scan_bid_segments
+
+    parse = make_native_parse_handler(storage, cache, settings, vlm_client=vlm_client)
+
+    def prepare(ctx, page, text):
+        try:
+            chunks = prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text,
+                                         embedding_client=embedding_client)
+        except ModelError as exc:
+            logger.warning("页面向量不可用，仅准备文字切片（%s）", type(exc).__name__)
+            chunks = prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text)
+        ctx.prepared_pages.append((page["document_id"], page["page_no"], chunks))
+
+    def prepare_run(ctx):
+        model = embedding_client.model_name if embedding_client else None
+        with db.tenant_tx(ctx.tenant_id) as conn:
+            pages = conn.execute(
+                """SELECT p.document_id,p.page_no,p.extracted_text
+                     FROM app.documents d JOIN app.document_pages p
+                       ON p.tenant_id=d.tenant_id AND p.document_id=d.id
+                    WHERE d.tenant_id=%s AND d.project_id=%s AND d.batch_id=%s
+                      AND p.parse_status='ok' AND p.extracted_text <> ''
+                      AND NOT EXISTS (
+                          SELECT 1 FROM app.document_chunks c
+                           WHERE c.tenant_id=p.tenant_id AND c.project_id=d.project_id
+                             AND c.document_id=p.document_id AND c.page_no=p.page_no
+                             AND c.tokenizer_version=%s
+                             AND (%s::text IS NULL OR (c.embedding_model=%s AND c.embedding IS NOT NULL)))
+                    ORDER BY p.document_id,p.page_no""",
+                (ctx.tenant_id, ctx.project_id, ctx.bid_batch_id, TOKENIZER_VERSION, model, model),
+            ).fetchall()
+        for page in pages:
+            if ctx.should_stop():
+                return
+            prepare(ctx, page, page["extracted_text"])
+
+    def parse_page(ctx: PageParseContext):
+        result = parse(ctx)
+        if isinstance(ctx, JobContext):
+            ctx.cost_cny = result.cost_cny
+            if not ctx.should_stop():
+                prepare(ctx, ctx.page, result.extracted_text)
+        return result
+
+    # 同轮并发只由一个任务构建索引和支付扫描费用。不同轮次不共用慢操作锁。
+    ready = threading.Condition()
+    runs = OrderedDict()
+    building = set()
+    scanned = set()
+
+    def check_stop(ctx):
+        if ctx.should_stop():
+            raise CancelledError()
+
+    def load_run(ctx, key):
+        with ready:
+            scan = settings.stage3_llm_segment_scan_enabled and key not in scanned
+            # LRU 淘汰后只保留未结束轮次的扫描标记，避免重复付费。
+            expired_candidates = [k for k in scanned if k[0] == ctx.tenant_id and k not in runs
+                                  and k not in building]
+        with db.tenant_tx(ctx.tenant_id) as conn:
+            if expired_candidates:
+                ended = conn.execute(
+                    """SELECT id FROM app.review_runs WHERE tenant_id=%s AND id=ANY(%s)
+                         AND status IN ('completed','cancelled','failed')""",
+                    (ctx.tenant_id, [k[2] for k in expired_candidates]),
+                ).fetchall()
+                ended_ids = {row["id"] for row in ended}
+                with ready:
+                    scanned.difference_update(k for k in expired_candidates if k[2] in ended_ids)
+            page_rows = conn.execute(
+                """SELECT p.document_id,p.page_no,p.extracted_text,p.page_content_sha256,
+                          p.parse_route,p.bbox_index_json,p.parse_status
+                     FROM app.documents d JOIN app.document_pages p
+                       ON p.tenant_id=d.tenant_id AND p.document_id=d.id
+                    WHERE d.tenant_id=%s AND d.project_id=%s AND d.batch_id=%s
+                      AND ((p.parse_status='ok' AND p.extracted_text <> '') OR p.parse_status <> 'ok')
+                    ORDER BY d.id,p.page_no""",
+                (ctx.tenant_id, ctx.project_id, ctx.bid_batch_id),
+            ).fetchall()
+            pages, unreadable_pages = [], []
+            for row in page_rows:
+                if row.get("parse_status", "ok") == "ok":
+                    pages.append(row)
+                else:
+                    unreadable_pages.append(row["page_no"])
+            checkpoints = []
+            if scan and pages:
+                rows = conn.execute(
+                    """SELECT id,summary,category,structured_spec_json FROM app.checkpoints
+                        WHERE tenant_id=%s AND project_id=%s AND checkpoint_set_id=%s
+                          AND status <> 'deprecated' ORDER BY code,id""",
+                    (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id),
+                ).fetchall()
+                checkpoints = [row for row in rows if not skip_retrieval(row)]
+        check_stop(ctx)
+        index = BM25BidIndex(chunk_bid_pages_contextual(pages))
+        hits = {}
+
+        def charge(amount):
+            ctx.cost_cny += amount
+
+        if checkpoints:
+            check_stop(ctx)
+            with ready:
+                scanned.add(key)
+            try:
+                hits = scan_bid_segments(
+                    pages, checkpoints, tenant_id=ctx.tenant_id, model_client=model_client,
+                    on_cost=charge, should_stop=ctx.should_stop,
+                )
+            except (ModelError, NotImplementedError, AssertionError) as exc:
+                check_stop(ctx)
+                logger.warning("分段扫描不可用，改用 BM25 检索（%s）", type(exc).__name__)
+        by_page = {(str(p["document_id"]), p["page_no"]): p for p in pages}
+        return index, by_page, hits, unreadable_pages
+
+    def get_run(ctx):
+        key = (ctx.tenant_id, ctx.project_id, ctx.run_id, ctx.bid_batch_id)
+        with ready:
+            while key in building:
+                check_stop(ctx)
+                ready.wait(timeout=0.5)
+            check_stop(ctx)
+            if key in runs:
+                runs.move_to_end(key)
+                return runs[key]
+            building.add(key)
+        try:
+            result = load_run(ctx, key)
+            with ready:
+                runs[key] = result
+                if len(runs) > 16:
+                    runs.popitem(last=False)
+            return result
+        finally:
+            with ready:
+                building.remove(key)
+                ready.notify_all()
+
+    def check_checkpoint(ctx):
+        check_stop(ctx)
+        query = ctx.checkpoint["summary"]
+        pages = []
+        unreadable_pages = []
+        by_page = {}
+        deadline = None
+        switches = None
+        before = ctx.cost_cny
+        top_k = settings.stage3_retrieval_top_k
+        if not skip_retrieval(ctx.checkpoint):
+            index, by_page, hits, unreadable_pages = get_run(ctx)
+            ranked = index.search_pages(query, category=ctx.checkpoint.get("category", ""))
+            with db.tenant_tx(ctx.tenant_id) as conn:
+                projects = conn.execute(
+                    "SELECT bid_deadline,outline_json FROM app.projects WHERE tenant_id=%s AND id=%s",
+                    (ctx.tenant_id, ctx.project_id),
+                ).fetchall()
+                if projects:
+                    deadline = projects[0].get("bid_deadline")
+                    outline = projects[0].get("outline_json")
+                    if isinstance(outline, dict):
+                        switches = outline.get("tender_switches")
+            check_stop(ctx)
+            vector_pages = []
+            if embedding_client is not None:
+                try:
+                    vector = embedding_client.embed([query], tenant_id=ctx.tenant_id)[0]
+                    check_stop(ctx)
+                    with db.tenant_tx(ctx.tenant_id) as conn:
+                        vector_pages = retrieve_vector_pages(
+                            conn, tenant_id=ctx.tenant_id, project_id=ctx.project_id,
+                            bid_batch_id=ctx.bid_batch_id, query_embedding=vector,
+                            embedding_model=embedding_client.model_name,
+                        )
+                except ModelError as exc:
+                    logger.warning("向量检索不可用，保留词面和分段扫描结果（%s）", type(exc).__name__)
+            keys = fuse_three_way([r[0] for r in ranked], vector_pages, hits.get(ctx.checkpoint["id"], []),
+                                  vector_weight=settings.stage3_vector_rrf_weight)
+            pages = [by_page[k] for k in keys if k in by_page][:top_k]
+        check_stop(ctx)
+        review = review_single_checkpoint(ctx.checkpoint, pages, tenant_id=ctx.tenant_id,
+                                          model_client=model_client, bid_deadline=deadline,
+                                          tender_switches=switches, emit_manual=False,
+                                          all_pages=list(by_page.values()),
+                                          unreadable_pages=unreadable_pages,
+                                          red_pass_recheck=settings.stage3_red_pass_recheck_enabled)
+        return replace(review, cost_cny=review.cost_cny + (ctx.cost_cny - before))
+
+    def check_quotes(ctx):
+        with db.tenant_tx(ctx.tenant_id) as conn:
+            pages = conn.execute(
+                """SELECT p.document_id,p.page_no,p.extracted_text,p.page_content_sha256,pr.bid_deadline
+                     FROM app.documents d JOIN app.document_pages p
+                       ON p.tenant_id=d.tenant_id AND p.document_id=d.id
+                     JOIN app.projects pr ON pr.tenant_id=d.tenant_id AND pr.id=d.project_id
+                    WHERE d.tenant_id=%s AND d.project_id=%s AND d.batch_id=%s AND p.parse_status='ok'
+                    ORDER BY d.id,p.page_no""",
+                (ctx.tenant_id, ctx.project_id, ctx.bid_batch_id),
+            ).fetchall()
+            limits = conn.execute(
+                """SELECT lot_code,budget_amount,max_ceiling_price,min_abnormal_price,unit_price_limits_json
+                    FROM app.tender_lot_limits
+                    WHERE tenant_id=%s AND checkpoint_set_id=%s""",
+                (ctx.tenant_id, ctx.checkpoint_set_id),
+            ).fetchall()
+            checkpoints = conn.execute(
+                """SELECT id, code, summary, content_hash, structured_spec_json FROM app.checkpoints
+                    WHERE tenant_id=%s AND checkpoint_set_id=%s AND status <> 'deprecated'
+                    ORDER BY code, id""",
+                (ctx.tenant_id, ctx.checkpoint_set_id),
+            ).fetchall()
+
+        def charge(cost):
+            ctx.cost_cny += cost
+
+        items, findings, cost = extract_and_evaluate_quotes(
+            pages, limits, tenant_id=ctx.tenant_id, model_client=model_client,
+            on_cost=charge, should_stop=ctx.should_stop,
+        )
+        deadline = pages[0].get("bid_deadline") if pages else None
+        if deadline and not ctx.should_stop():
+            # 报价提取后再读本轮已提交的要点结果，模型调用期间不占用事务。
+            with db.tenant_tx(ctx.tenant_id) as conn:
+                existing = conn.execute(
+                    """SELECT finding_type,level,diff_reason,evidence_refs_json
+                         FROM app.review_findings WHERE tenant_id=%s AND run_id=%s""",
+                    (ctx.tenant_id, ctx.run_id),
+                ).fetchall()
+            findings.extend(check_expired_certificates(
+                pages, deadline, [FindingDraft(**row) for row in existing] + findings,
+            ))
+        findings.extend(build_manual_checklist_findings(checkpoints))
+        return QuoteReviewResult(items, [
+            f if f.base_fingerprint is not None else replace(f, base_fingerprint=compute_base_fingerprint(
+                "global", f.evidence_refs_json, f.finding_type, f.level
+            )) for f in findings
+        ], cost)
+
+    return JobHandlers(parse_page, check_checkpoint, check_quotes, prepare_run)
+
+
+def run_worker_pool(
+    settings: Settings,
+    *,
+    stop_event: threading.Event | None = None,
+    handlers: JobHandlers | None = None,
+) -> None:
+    if settings.worker_concurrency < 1:
+        raise ValueError(f"worker_concurrency 必须 >= 1，实际为 {settings.worker_concurrency}")
+
+    stop_event = stop_event or threading.Event()
+    cache = None
+    if handlers is None:
+        from .pdf_cache import PdfDiskCache
+        from .pdf_parser import make_native_parse_handler
+        from .storage import ObjectStorage
+
+        storage = ObjectStorage(settings)
+        cache = PdfDiskCache(
+            storage,
+            root_dir=settings.pdf_cache_dir,
+            max_bytes=settings.pdf_cache_max_bytes,
+            ttl_seconds=settings.pdf_cache_ttl_seconds,
+        )
+        handlers = JobHandlers(parse_page=make_native_parse_handler(storage, cache, settings))
+
+    db = Database(
+        settings.worker_conninfo(),
+        settings.worker_pool_min,
+        max(settings.worker_pool_max, settings.worker_concurrency + 2),
+        name="bid-precheck-worker",
+    )
+    model_client = vlm_client = embedding_client = None
+    db.open()
+    try:
+        if (settings.llm_api_key or "").strip():
+            model_client = OpenAICompatibleModelClient(settings)
+            if cache is not None:  # 显式传入的处理器优先
+                config = settings.effective_vlm_config()
+                if config:
+                    base, key, model = config
+                    vlm_client = OpenAICompatibleModelClient(settings.model_copy(update={
+                        "llm_base_url": base, "llm_api_key": key, "llm_model": model,
+                    }))
+                if (settings.embedding_api_key or "").strip():
+                    embedding_client = OpenAICompatibleEmbeddingClient(settings)
+                handlers = make_stage3_handlers(
+                    db, storage, cache, settings, model_client=model_client,
+                    vlm_client=vlm_client, embedding_client=embedding_client,
+                )
+        workers = [
+            ReviewWorker(
+                db,
+                worker_id=default_worker_id(str(i + 1)) if settings.worker_concurrency > 1 else default_worker_id(),
+                lease_seconds=settings.worker_lease_seconds,
+                heartbeat_seconds=settings.worker_heartbeat_seconds,
+                retry_base_delay=settings.worker_retry_base_delay_seconds,
+                retry_max_delay=settings.worker_retry_max_delay_seconds,
+                handlers=handlers,
+                tender_model_client=model_client,
+            )
+            for i in range(settings.worker_concurrency)
+        ]
+        crashed: list[tuple[str, str]] = []
+        crash_lock = threading.Lock()
+
+        def _run_thread(worker: ReviewWorker, thread_name: str) -> None:
+            try:
+                worker.run_forever(stop_event, poll_interval=settings.worker_poll_interval_seconds)
+            except BaseException as exc:
+                log_sanitized_error(logger, f"Worker 线程异常退出 name={thread_name}", "worker-pool", exc)
+                with crash_lock:
+                    crashed.append((thread_name, type(exc).__name__))
+                stop_event.set()
+            else:
+                if not stop_event.is_set():
+                    with crash_lock:
+                        crashed.append((thread_name, "UnexpectedEarlyExit"))
+                    stop_event.set()
+
+        threads = [
+            threading.Thread(
+                target=_run_thread,
+                args=(w, f"worker-{i + 1}"),
+                name=f"worker-{i + 1}",
+            )
+            for i, w in enumerate(workers)
+        ]
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            stop_event.wait(0.5)
+            for t in threads:
+                t.join(timeout=0.1)
+        if crashed:
+            summary = ", ".join(f"{name}:{err}" for name, err in crashed)
+            raise WorkerPoolError(f"后台 Worker 线程意外退出（{summary}）")
+    finally:
+        db.close()
+        for client in (model_client, vlm_client, embedding_client):
+            if client is not None:
+                client.close()
+        if cache is not None:
+            cache.close()
+
+
+def main() -> None:
+    setup_trace_logging()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    settings = Settings()
+    stop_event = threading.Event()
+
+    def _stop(_signum, _frame) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    logger.info("后台 Worker 启动（concurrency=%s, lease=%ss）", settings.worker_concurrency, settings.worker_lease_seconds)
+    try:
+        run_worker_pool(settings, stop_event=stop_event)
+    except WorkerPoolError as exc:
+        logger.error("后台 Worker 异常退出：%s", exc)
+        raise SystemExit(1) from None
+    logger.info("后台 Worker 已安全退出")

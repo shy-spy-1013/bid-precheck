@@ -1,0 +1,57 @@
+-- 每个测试文件执行前都会先执行这里（由 scripts/test_db.sh 拼在前面）：测试小工具 + 两套演示租户。
+-- 函数都建在 pg_temp（本次连接专用的临时区），连接断开就消失。
+\set ON_ERROR_STOP on
+\set VERBOSITY terse
+
+CREATE FUNCTION pg_temp.ok(name text, cond boolean) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF cond IS NOT TRUE THEN RAISE EXCEPTION '不通过 %', name; END IF;
+  RAISE NOTICE '通过  %', name;
+END $$;
+
+-- 执行一句本该被拒绝的 SQL：没报错、或报错原因不对，都算不通过
+CREATE FUNCTION pg_temp.must_fail(name text, stmt text, pattern text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE msg text;
+BEGIN
+  BEGIN
+    EXECUTE stmt;
+  EXCEPTION WHEN OTHERS THEN
+    msg := SQLERRM;
+  END;
+  IF msg IS NULL THEN RAISE EXCEPTION '不通过 %：本该被拒绝，却执行成功了', name; END IF;
+  IF msg !~ pattern THEN RAISE EXCEPTION '不通过 %：被拒绝了，但原因不对：%', name, msg; END IF;
+  RAISE NOTICE '通过  %（数据库报：%）', name, msg;
+END $$;
+
+-- 执行一句改数据的 SQL，返回实际影响了几行
+CREATE FUNCTION pg_temp.affected(stmt text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE n bigint;
+BEGIN EXECUTE stmt; GET DIAGNOSTICS n = ROW_COUNT; RETURN n; END $$;
+
+-- 执行一句改数据的 SQL，影响行数和预期不符就立刻不通过。
+-- 有先后顺序的操作必须一句一句用它执行，不能塞进同一个 ok(... AND ...) 里：PostgreSQL 不保证 AND 两边的执行顺序。
+CREATE FUNCTION pg_temp.step(stmt text, expected bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE n bigint;
+BEGIN
+  EXECUTE stmt; GET DIAGNOSTICS n = ROW_COUNT;
+  IF n <> expected THEN RAISE EXCEPTION '不通过 预期影响 % 行，实际 % 行：%', expected, n, left(stmt, 120); END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.as_tenant(t text) RETURNS void LANGUAGE sql AS $$
+  SELECT set_config('app.tenant_id', t, true) $$;
+
+-- 两套演示租户（超级用户写入，不受 RLS 约束）。编号规则：a0…=租户甲、b0…=租户乙；末位 0=租户 1=用户 2=项目
+CREATE FUNCTION pg_temp.seed_two_tenants() RETURNS void LANGUAGE sql AS $$
+  INSERT INTO app.tenants (id, name) VALUES
+    ('a0000000-0000-0000-0000-000000000000', '演示租户甲'),
+    ('b0000000-0000-0000-0000-000000000000', '演示租户乙');
+  INSERT INTO app.users (id, tenant_id, email, display_name) VALUES
+    ('a0000000-0000-0000-0000-000000000001', 'a0000000-0000-0000-0000-000000000000', 'a@example.test', '甲-张工'),
+    ('b0000000-0000-0000-0000-000000000001', 'b0000000-0000-0000-0000-000000000000', 'b@example.test', '乙-李工');
+  INSERT INTO app.projects (id, tenant_id, name, created_by) VALUES
+    ('a0000000-0000-0000-0000-000000000002', 'a0000000-0000-0000-0000-000000000000', '甲-政务云项目', 'a0000000-0000-0000-0000-000000000001'),
+    ('b0000000-0000-0000-0000-000000000002', 'b0000000-0000-0000-0000-000000000000', '乙-医院等保项目', 'b0000000-0000-0000-0000-000000000001');
+  INSERT INTO app.project_members (tenant_id, project_id, user_id, role) VALUES
+    ('a0000000-0000-0000-0000-000000000000', 'a0000000-0000-0000-0000-000000000002', 'a0000000-0000-0000-0000-000000000001', 'tech'),
+    ('b0000000-0000-0000-0000-000000000000', 'b0000000-0000-0000-0000-000000000002', 'b0000000-0000-0000-0000-000000000001', 'admin');
+$$;

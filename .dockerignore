@@ -1,0 +1,12 @@
+# 白名单构建，默认排除 .git、.env、data、.venv、evals、tests、experiments 等。
+*
+!pyproject.toml
+!uv.lock
+!src/
+src/*
+!src/bid_precheck/
+**/.env*
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store
+**/*.pdf

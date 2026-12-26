@@ -1,0 +1,36 @@
+[project]
+name = "bid-precheck"
+version = "0.1.0"
+description = "招标合规预审工作台后端"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "psycopg[binary]>=3.2",
+  "psycopg-pool>=3.2",
+  "pydantic-settings>=2.6",
+  "pypdfium2>=5.15.2",
+  "boto3>=1.45.3",
+  "openai>=3.74.1",
+  "python-docx>=1.2.0",
+  "jieba>=0.42.1",
+  "pillow>=13.0.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "httpx>=0.28",
+  "pypdf>=7.4.1",
+  "reportlab>=5.1.3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bid_precheck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

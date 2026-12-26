@@ -1,0 +1,148 @@
+# 全栈：docker compose up -d --build。仅启动本地开发底座：docker compose up -d db s3。
+# 用法见 docs/本地开发环境.md。密码都在 .env 里（不进 git），模板见 .env.example。
+
+name: bid-precheck
+
+x-app: &app
+  build: .
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+    s3:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
+# 容器互联使用固定内部端口。禁止通过 env_file 整份注入 .env。
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-prod}
+  DB_HOST: db
+  S3_ENDPOINT: http://s3:8333
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?}
+  S3_BUCKET: ${S3_BUCKET:-bid-precheck-dev}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先按 .env.example 建好 .env}
+      POSTGRES_DB: bid_precheck
+      # 建库必须是 UTF-8 字符分类，不能用 C：C 下中文切不出任何三元组，pg_trgm 型号匹配会失效（Schema P1-4）
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.utf8"
+      # 下面三个给建库脚本建账号用
+      APP_OWNER_PASSWORD: ${APP_OWNER_PASSWORD:?}
+      APP_WEB_PASSWORD: ${APP_WEB_PASSWORD:?}
+      APP_WORKER_PASSWORD: ${APP_WORKER_PASSWORD:?}
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432" # 只监听本机，局域网里的其他电脑连不上
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro # 只在第一次建库时执行
+    healthcheck:
+      # 首次初始化临时实例只开放 Unix socket，等正式实例可走 TCP 再迁移。
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "bid_precheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  s3:
+    image: chrislusf/seaweedfs:latest
+    restart: unless-stopped
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?}
+      S3_BUCKET: ${S3_BUCKET:-bid-precheck-dev}
+    # 启动前把访问密钥写成 SeaweedFS 的身份配置文件（只在容器里，不落到仓库）
+    entrypoint: ["/bin/sh", "/seaweed-start.sh"]
+    ports:
+      - "127.0.0.1:${S3_PORT:-8333}:8333" # 只暴露 S3 接口；管理界面不对外
+    volumes:
+      - s3data:/data
+      - ./docker/seaweedfs/start.sh:/seaweed-start.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # 全栈自动补齐未执行的迁移，也可手动 docker compose run --rm migrate up。
+  migrate:
+    image: ghcr.io/amacneil/dbmate:2
+    command: ["up"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # 用表所有者 app_owner 执行迁移；业务代码永远不用这个账号
+      DATABASE_URL: postgres://app_owner:${APP_OWNER_PASSWORD:?}@db:5432/bid_precheck?sslmode=disable&search_path=app
+      DBMATE_MIGRATIONS_DIR: /db/migrations
+      DBMATE_MIGRATIONS_TABLE: app.schema_migrations
+      DBMATE_NO_DUMP_SCHEMA: "true"
+    volumes:
+      - ./db/migrations:/db/migrations:ro
+
+  web:
+    <<: *app
+    environment:
+      <<: *app-env
+      APP_WEB_PASSWORD: ${APP_WEB_PASSWORD:?}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://127.0.0.1:${S3_PORT:-8333}}
+      DEV_IDENTITY_SWITCH: ${DEV_IDENTITY_SWITCH:-false}
+    volumes:
+      - ./db/seeds/dev_identities.json:/app/db/seeds/dev_identities.json:ro
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json, sys, urllib.request;
+          sys.exit(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)).get('ok') is not True)
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "bid_precheck.worker"]
+    environment:
+      <<: *app-env
+      APP_WORKER_PASSWORD: ${APP_WORKER_PASSWORD:?}
+      PDF_CACHE_DIR: /var/cache/bid-precheck
+      # 仅透传白名单中的模型配置，未设置时由 Settings 提供默认值。
+      LLM_BASE_URL:
+      LLM_API_KEY:
+      LLM_MODEL:
+      LLM_REASONING_EFFORT:
+      LLM_TIMEOUT_SECONDS:
+      LLM_MAX_RETRIES:
+      LLM_GLOBAL_MAX_CONCURRENCY:
+      LLM_TENANT_MAX_CONCURRENCY:
+      LLM_INPUT_PRICE_CNY_PER_1M:
+      LLM_OUTPUT_PRICE_CNY_PER_1M:
+      VLM_ENABLED:
+      VLM_BASE_URL:
+      VLM_API_KEY:
+      VLM_MODEL:
+      VLM_RENDER_DPI:
+      EMBEDDING_BASE_URL:
+      EMBEDDING_API_KEY:
+      EMBEDDING_MODEL:
+      EMBEDDING_TIMEOUT_SECONDS:
+      STAGE3_RETRIEVAL_TOP_K:
+      STAGE3_LLM_SEGMENT_SCAN_ENABLED:
+    volumes:
+      - pdfcache:/var/cache/bid-precheck
+
+volumes:
+  pgdata:
+  s3data:
+  pdfcache:

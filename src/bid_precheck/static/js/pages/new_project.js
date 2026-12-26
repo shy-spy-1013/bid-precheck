@@ -1,0 +1,156 @@
+import { createBatch, createProject } from "../api.js";
+import { DRILL_NOTICE, esc, mountPdfUploader, toast } from "../ui.js";
+
+function toBeijingIso(localValue) {
+  const v = (localValue || "").trim();
+  if (!v) return null;
+  return v.length === 16 ? `${v}:00+08:00` : `${v}+08:00`;
+}
+
+export async function renderNewProjectPage(root) {
+  let createdProjectId = null;
+  let createdBatchId = null;
+  let sealedInfo = null;
+
+  function renderDoneView() {
+    const { projectName, docs } = sealedInfo;
+    const totalPages = docs.reduce((sum, d) => sum + (d.page_count || 0), 0);
+    root.innerHTML = `
+      <div class="crumb"><a href="#/projects">我的投标项目</a> / ${esc(projectName)} / 上传完成</div>
+      <div class="panel" style="max-width:760px">
+        <h2>招标文件已上传并封存</h2>
+        <div class="banner info" style="margin-top:12px">
+          已保存 <b>${docs.length}</b> 份招标文件（共 <b>${totalPages}</b> 页），文件清单已封存。
+          <br>进入项目工作台即可拆解招标文件，核对要点表并导出投标文件目录。
+        </div>
+        <div class="file-list">
+          ${docs.map((d) => `<div class="file-item"><span>📄 ${esc(d.file_name)} <span class="muted">· ${d.page_count} 页</span></span><span class="pill green">已保存</span></div>`).join("")}
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
+          <button type="button" id="btnBackProjects">返回项目列表</button>
+          <button type="button" class="primary" id="btnGoDetail">进入项目工作台 →</button>
+        </div>
+      </div>
+    `;
+    root.querySelector("#btnBackProjects")?.addEventListener("click", () => {
+      location.hash = "#/projects";
+    });
+    root.querySelector("#btnGoDetail")?.addEventListener("click", () => {
+      location.hash = `#/projects/${createdProjectId}`;
+    });
+  }
+
+  root.innerHTML = `
+    <div class="crumb"><a href="#/projects">我的投标项目</a> / 新建项目</div>
+    <div class="page-head">
+      <div>
+        <h1>新建项目</h1>
+        <div class="sub">先填项目信息并上传招标文件 PDF；确认封存后进入项目工作台。</div>
+      </div>
+    </div>
+    <div class="panel" style="max-width:780px">
+      <div class="grid2">
+        <div class="form-row">
+          <label class="lbl" for="npName">项目名称（必填）</label>
+          <input id="npName" style="width:100%" maxlength="200" placeholder="例如：某单位网络安全设备采购项目">
+        </div>
+        <div class="form-row">
+          <label class="lbl" for="npDeadline">截标时间（可选，按北京时间填写）</label>
+          <input id="npDeadline" type="datetime-local" style="width:100%">
+        </div>
+      </div>
+      <div class="form-row">
+        <label class="lbl">招标文件（可一次上传多个 PDF：招标正文、附件等）</label>
+        <div id="tenderUploader"></div>
+      </div>
+    </div>
+  `;
+
+  const nameInput = root.querySelector("#npName");
+  const deadlineInput = root.querySelector("#npDeadline");
+  const uploaderHost = root.querySelector("#tenderUploader");
+
+  mountPdfUploader(uploaderHost, {
+    hint: "只接受无打开密码的 PDF，单文件上限 500 MB；开始上传第一份文件时自动创建项目。",
+    sealLabel: "确认并封存招标文件",
+    cancelButtonHtml: `<button type="button" id="btnCancelNew">取消</button>`,
+    ensureBatch: async () => {
+      if (createdBatchId) return { projectId: createdProjectId, batchId: createdBatchId };
+      const name = nameInput.value.trim();
+      if (!name) {
+        nameInput.focus();
+        throw new Error("请先填写项目名称再上传招标文件");
+      }
+      const proj = await createProject({
+        name,
+        is_drill: false,
+        bid_deadline: toBeijingIso(deadlineInput.value),
+      });
+      createdProjectId = proj.id;
+      nameInput.disabled = true;
+      deadlineInput.disabled = true;
+      const batch = await createBatch(proj.id, { batch_type: "tender_init" });
+      createdBatchId = batch.id;
+      return { projectId: createdProjectId, batchId: createdBatchId };
+    },
+    onSealed: async ({ docs }) => {
+      sealedInfo = { projectName: nameInput.value.trim(), docs };
+      toast("招标文件已封存");
+      renderDoneView();
+    },
+  });
+
+  uploaderHost.addEventListener("click", (ev) => {
+    if (ev.target?.id === "btnCancelNew") {
+      location.hash = "#/projects";
+    }
+  });
+}
+
+export async function renderNewDrillPage(root) {
+  root.innerHTML = `
+    <div class="crumb"><a href="#/projects">我的投标项目</a> / 新建演练项目</div>
+    <div class="page-head">
+      <div>
+        <h1>新建演练项目</h1>
+        <div class="sub">演练项目建好后不能转为正式项目；要转正式，只能重新新建。</div>
+      </div>
+    </div>
+    <div class="panel" style="max-width:740px">
+      <div class="form-row">
+        <label class="lbl" for="ndName">演练项目名称（必填）</label>
+        <input id="ndName" style="width:100%" maxlength="200" placeholder="例如：政务云扩容练习">
+      </div>
+      <div class="warn-box">
+        ${DRILL_NOTICE}。演练不计入正式操作记录，无需上传招标文件。
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+        <button type="button" id="btnCancelDrill">取消</button>
+        <button type="button" class="primary" id="btnCreateDrill" disabled>创建演练项目</button>
+      </div>
+    </div>
+  `;
+
+  const input = root.querySelector("#ndName");
+  const submitBtn = root.querySelector("#btnCreateDrill");
+  input.addEventListener("input", () => {
+    submitBtn.disabled = !input.value.trim();
+  });
+  root.querySelector("#btnCancelDrill")?.addEventListener("click", () => {
+    location.hash = "#/projects";
+  });
+  submitBtn.addEventListener("click", async () => {
+    const name = input.value.trim();
+    if (!name) return;
+    submitBtn.disabled = true;
+    try {
+      const proj = await createProject({ name, is_drill: true });
+      toast("演练项目已创建");
+      location.hash = `#/projects/${proj.id}`;
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      toast(err.detail || err.message || "创建失败");
+      submitBtn.disabled = false;
+    }
+  });
+}

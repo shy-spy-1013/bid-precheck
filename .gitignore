@@ -1,0 +1,31 @@
+# 密钥与本地配置
+.env
+.env.*
+!.env.example
+
+# 数据与真实文档
+data/
+*.pdf
+
+# Docker 数据卷
+volumes/
+pgdata/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
