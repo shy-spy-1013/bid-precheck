@@ -579,6 +579,7 @@ def _to_item(draft):
 def extract_and_evaluate_quotes(
     pages: list[dict], lot_limits: list[dict], *, tenant_id: str | UUID,
     model_client: ModelClient, batch_size: int = 4, on_cost=None, should_stop=None,
+    reasoning_effort: str | None = None,
 ) -> tuple[list[QuoteItemDraft], list[FindingDraft], Decimal]:
     if batch_size < 1:
         raise ValueError("每批页数必须为正")
@@ -600,6 +601,7 @@ def extract_and_evaluate_quotes(
         request = ModelRequest(
             tenant_id, STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT, "\n".join(map(wrap_bid_page, batch)),
             response_model=QuoteExtractOutput, purpose="stage3_quote_extract",
+            reasoning_effort=reasoning_effort,
         )
         response = None
         for attempt in range(2):

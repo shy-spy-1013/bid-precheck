@@ -45,6 +45,7 @@ def compute_vlm_page_sha256(
 def parse_page_with_vlm(
     pdf_path: Path, page_no: int, *, tenant_id: str | UUID, vlm_client: ModelClient,
     dpi: int = 150, header_crop_ratio: float = 0.09, footer_crop_ratio: float = 0.09,
+    reasoning_effort: str | None = None,
 ) -> ParsedPageResult:
     image = render_pdf_page_rgb(pdf_path, page_no, dpi=dpi)
     png = io.BytesIO()
@@ -54,6 +55,7 @@ def parse_page_with_vlm(
             tenant_id, STAGE3_VLM_PAGE_SYSTEM_PROMPT, "请读取这一页并按要求输出 JSON。",
             images_base64=(("image/png", png.getvalue()),),
             response_model=VlmPageOutput, purpose="stage3_vlm_page",
+            reasoning_effort=reasoning_effort,
         ))
     except (ModelOutputError, ModelPermanentError) as exc:
         raise PageFastFail(GENERIC, parse_route="vlm", cost_cny=getattr(exc, "cost_cny", 0)) from None
@@ -64,7 +66,8 @@ def parse_page_with_vlm(
     valid_chars = sum(
         1 for char in text if not char.isspace() and unicodedata.category(char)[0] not in "PS"
     )
-    if valid_chars < 5:
+    unreadable_marks = parsed.extracted_text.count("[模糊无法辨认]")
+    if valid_chars < 5 or unreadable_marks >= 3 or (unreadable_marks >= 2 and valid_chars < 120):
         raise PageFastFail(GENERIC, parse_route="vlm", cost_cny=resp.usage.cost_cny)
     digest = compute_vlm_page_sha256(
         image, header_is_pure_boilerplate=parsed.header_is_pure_boilerplate,

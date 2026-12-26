@@ -1,9 +1,11 @@
 """投标文件顺序分段扫描。模型仅接收当前分段和本批要点的临时编号。"""
 
+import hashlib
+import json
+from collections import deque
 from concurrent.futures import CancelledError, FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from decimal import Decimal
-from itertools import product
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -114,11 +116,17 @@ def build_scan_user_prompt(segment: Segment, qbatch: list[tuple[str, dict[str, A
         "- relevance 取值仅限 high（直接证据页/明确响应或矛盾页）或 medium（间接参考/需复核页）。\n"
         "- 若某条要点在本段没有任何相关页，可省略该条或 pages 填空数组。\n"
         "- 只使用本段实际出现的 gid；不要臆造页码。\n\n"
-        "【检查要点列表】\n"
-        + "\n".join(q_lines)
-        + "\n\n【投标文件页面片段】\n"
+        "【投标文件页面片段】\n"
         + "\n".join(p_blocks)
+        + "\n\n【检查要点列表】\n"
+        + "\n".join(q_lines)
     )
+
+
+def _segment_cache_key(tenant_id, segment: Segment) -> str:
+    # 保留页边界，避免正文拼接相同但分页不同的两段共用标识。
+    payload = [str(tenant_id), segment.seg_id, [(p.gid, p.text) for p in segment.pages]]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
 def fuse_s6a_with_llm(
@@ -181,13 +189,15 @@ def _checkpoint_key(checkpoint):
 def scan_bid_segments(
     pages: list[dict], checkpoints: list[dict], *, tenant_id, model_client: ModelClient,
     max_pages=12, max_chars=10000, query_batch_size=14, max_workers=4,
-    on_cost=None, should_stop=None,
+    on_cost=None, should_stop=None, reasoning_effort: str | None = None,
 ) -> dict[Any, list[tuple[tuple[str, int], str]]]:
     """有界并发。协调线程结算每次请求，出错或取消后只收尾在途请求。"""
     indexed = build_indexed_pages(pages)
     segments = segment_pages(indexed, max_pages=max_pages, max_chars=max_chars)
     batches = batch_queries(checkpoints, batch_size=query_batch_size)
-    tasks = product(segments, batches)
+    # 各段可同时预热。同段只有第 0 批成功（包括格式重试）才开放后续批次。
+    tasks = deque((segment, 0, 0) for segment in segments if batches)
+    cache_keys = {s.seg_id: _segment_cache_key(tenant_id, s) for s in segments if batches}
     hits = {_checkpoint_key(q): {} for q in checkpoints}
     cost = Decimal(0)
     failure = None
@@ -209,28 +219,26 @@ def scan_bid_segments(
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         while True:
-            while len(pending) < max_workers and failure is None and not stopped():
-                task = next(tasks, None)
-                if task is None:
-                    break
-                segment, batch = task
+            while tasks and len(pending) < max_workers and failure is None and not stopped():
+                segment, i, attempt = tasks.popleft()
                 request = ModelRequest(
                     tenant_id, STAGE3_SEGMENT_SCAN_SYSTEM_PROMPT,
-                    build_scan_user_prompt(segment, batch),
+                    build_scan_user_prompt(segment, batches[i]),
                     response_model=SegmentScanOutput, max_tokens=16384, purpose="stage3_segment_scan",
+                    cache_key=cache_keys[segment.seg_id], reasoning_effort=reasoning_effort,
                 )
-                pending[pool.submit(call, request)] = (segment, batch, request, 0)
+                pending[pool.submit(call, request)] = (segment, i, attempt)
             if not pending:
                 break
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                segment, batch, request, attempt = pending.pop(future)
+                segment, i, attempt = pending.pop(future)
                 try:
                     response = future.result()
                 except ModelOutputError as exc:
                     charge(exc.cost_cny)
                     if not attempt and failure is None and not stopped():
-                        pending[pool.submit(call, request)] = (segment, batch, request, 1)
+                        tasks.appendleft((segment, i, 1))
                         continue
                     failure = failure or exc
                 except Exception as exc:
@@ -241,7 +249,9 @@ def scan_bid_segments(
                     if not isinstance(response.parsed, SegmentScanOutput):
                         failure = failure or ModelError("分段扫描返回类型不匹配")
                         continue
-                    keys = {cid: _checkpoint_key(q) for cid, q in batch}
+                    if i == 0:
+                        tasks.extendleft((segment, j, 0) for j in range(len(batches) - 1, 0, -1))
+                    keys = {cid: _checkpoint_key(q) for cid, q in batches[i]}
                     valid = {p.gid for p in segment.pages}
                     for match in response.parsed.matches:
                         if match.cid not in keys:

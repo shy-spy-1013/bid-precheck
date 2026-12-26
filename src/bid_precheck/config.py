@@ -13,6 +13,13 @@ from pydantic import BeforeValidator, Field, ValidationInfo, field_validator, mo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_RED_BATCH_SIZE = 5
+DEFAULT_YELLOW_BATCH_SIZE = 10
+DEFAULT_LOW_RISK_BATCH_SIZE = 16
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
+OptionalEffort = Annotated[
+    ReasoningEffort | None, BeforeValidator(lambda value: None if value == "" else value),
+]
 
 
 class Settings(BaseSettings):
@@ -54,17 +61,28 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: str | None = Field(default=None, repr=False, exclude=True)
     llm_model: str = "deepseek-flash"
-    llm_reasoning_effort: Annotated[
-        Literal["minimal", "low", "medium", "high"] | None,
-        BeforeValidator(lambda value: None if value == "" else value),
-    ] = None
+    llm_reasoning_effort: OptionalEffort = None
+    stage1_switches_reasoning_effort: OptionalEffort = "none"
+    stage3_vlm_reasoning_effort: OptionalEffort = None
+    stage3_quote_reasoning_effort: OptionalEffort = "none"
+    stage3_segment_scan_reasoning_effort: OptionalEffort = "none"
+    stage3_low_risk_reasoning_effort: OptionalEffort = "none"
     llm_timeout_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
     llm_global_max_concurrency: int = Field(default=8, ge=1, le=128)
     llm_tenant_max_concurrency: int = Field(default=3, ge=1)
     llm_input_price_cny_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
+    llm_cached_input_price_cny_per_1m: Decimal | None = Field(default=None, ge=0)
     llm_output_price_cny_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
 
+    stage3_full_bid_prefix_enabled: bool = True
+    stage3_full_bid_max_pages: int = Field(default=50, ge=1, le=200)
+    stage3_full_bid_max_chars: int = Field(default=38000, ge=2000, le=200000)
+    stage3_batch_review_enabled: bool = True
+    stage3_red_batch_size: int = Field(default=DEFAULT_RED_BATCH_SIZE, ge=1, le=20)
+    stage3_yellow_batch_size: int = Field(default=DEFAULT_YELLOW_BATCH_SIZE, ge=1, le=30)
+    stage3_low_risk_batch_size: int = Field(default=DEFAULT_LOW_RISK_BATCH_SIZE, ge=1, le=30)
+    stage3_long_cluster_max_pages: int = Field(default=14, ge=4, le=40)
     stage3_retrieval_top_k: int = Field(default=10, ge=1, le=20)
     stage3_llm_segment_scan_enabled: bool = True
     stage3_red_pass_recheck_enabled: bool = True

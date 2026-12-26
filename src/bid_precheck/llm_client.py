@@ -25,7 +25,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorType
 
 from . import tracing
-from .config import Settings
+from .config import ReasoningEffort, Settings
 
 if TYPE_CHECKING:
     import httpx
@@ -67,6 +67,8 @@ class ModelRequest:
     purpose: str = "generic"
     sanitize_pii: bool = True
     images_base64: tuple[tuple[str, bytes], ...] = field(default=(), repr=False)
+    reasoning_effort: ReasoningEffort | None = None
+    cache_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,8 @@ class ModelUsage:
     completion_tokens: int
     total_tokens: int
     cost_cny: Decimal
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -230,12 +234,17 @@ class _Completion:
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
-    reasoning_tokens: int | None = None
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
 
     @property
     def billable_output_tokens(self) -> int:
         # 部分兼容接口只在总量中计入思考 Token，已包含在输出中的部分不能重复计费。
         return max(self.completion_tokens, self.total_tokens - self.prompt_tokens)
+
+
+def _token_count(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
 
 
 def _reject_constant(_: str) -> None:
@@ -317,20 +326,29 @@ class _GuardedClient:
         tokens = result.prompt_tokens, result.completion_tokens, result.total_tokens
         if any(type(n) is not int or n < 0 for n in tokens):
             raise ModelOutputError("模型用量无效")
+        cached = _token_count(result.cached_tokens)
+        reasoning = _token_count(result.reasoning_tokens) or (
+            result.billable_output_tokens - result.completion_tokens
+        )
         try:
+            cached_price = self._settings.llm_cached_input_price_cny_per_1m
+            # 观测保留上游计数，计费时命中数最多按实际输入量计算。
+            discounted = min(cached, result.prompt_tokens) if cached_price is not None else 0
             cost = (
-                result.prompt_tokens * self._settings.llm_input_price_cny_per_1m
+                (result.prompt_tokens - discounted) * self._settings.llm_input_price_cny_per_1m
+                + discounted * (cached_price or 0)
                 + result.billable_output_tokens * self._settings.llm_output_price_cny_per_1m
             ) / 1_000_000
             rounded = cost.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             if rounded < 100_000_000:
-                return ModelUsage(*tokens, rounded)
+                return ModelUsage(*tokens, rounded, cached_tokens=cached, reasoning_tokens=reasoning)
         except ArithmeticError:
             pass
         raise ModelOutputError("模型费用超出可记录范围")
 
     def call(self, request: ModelRequest) -> ModelResponse:
-        with tracing.span("llm.call", retries=0, pii_redaction_count=0) as span:
+        with tracing.span("llm.call", purpose=request.purpose, retries=0, pii_redaction_count=0,
+                          cached_tokens=0, reasoning_tokens=0) as span:
             try:
                 return self._call(request, span)
             except ModelError as exc:
@@ -364,10 +382,8 @@ class _GuardedClient:
         span.set(
             prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
             total_tokens=usage.total_tokens, cost_cny=usage.cost_cny,
+            cached_tokens=usage.cached_tokens, reasoning_tokens=usage.reasoning_tokens,
         )
-        reasoning = result.reasoning_tokens or (result.billable_output_tokens - result.completion_tokens)
-        if reasoning > 0:
-            span.set(reasoning_tokens=reasoning)
         try:
             parsed = _parse(request, result, span)
         except ModelOutputError as exc:
@@ -417,10 +433,15 @@ class OpenAICompatibleModelClient(_GuardedClient):
             options["response_format"] = {"type": "json_object"}
         if request.max_tokens is not None:
             options["max_tokens"] = request.max_tokens
-        if self._settings.llm_reasoning_effort is not None:
-            options["reasoning_effort"] = self._settings.llm_reasoning_effort
+        effort = request.reasoning_effort or self._settings.llm_reasoning_effort
+        if effort is not None:
+            options["reasoning_effort"] = effort
+        if request.cache_key:
+            if not isinstance(request.cache_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request.cache_key):
+                raise ModelConfigError("模型缓存标识无效")
+            options["extra_headers"] = {"X-Prompt-Cache-Id": request.cache_key}
         try:
-            reply = self._client.chat.completions.create(
+            raw = self._client.chat.completions.with_raw_response.create(
                 model=self._settings.llm_model,
                 messages=[
                     {"role": "system", "content": request.system_prompt},
@@ -429,15 +450,19 @@ class OpenAICompatibleModelClient(_GuardedClient):
                 temperature=request.temperature,
                 **options,
             )
+            reply = raw.parse()
             choice = reply.choices[0]
             usage = getattr(reply, "usage", None)
-            details = getattr(usage, "completion_tokens_details", None)
-            reasoning = getattr(details, "reasoning_tokens", None)
+            # SDK 会把 true、数字字符串强转为整数，明细必须按原始 JSON 类型校验。
+            counts = raw.http_response.json().get("usage") or {}
+            inputs = counts.get("prompt_tokens_details")
+            outputs = counts.get("completion_tokens_details")
             return _Completion(
                 choice.message.content, reply.model or self._settings.llm_model,
                 choice.finish_reason, usage.prompt_tokens if usage else 0,
                 usage.completion_tokens if usage else 0, usage.total_tokens if usage else 0,
-                reasoning_tokens=reasoning if type(reasoning) is int and reasoning > 0 else None,
+                reasoning_tokens=_token_count(outputs.get("reasoning_tokens")) if isinstance(outputs, dict) else 0,
+                cached_tokens=_token_count(inputs.get("cached_tokens")) if isinstance(inputs, dict) else 0,
             )
         except openai.APIConnectionError:
             error = ModelTransientError("模型服务连接失败或超时")
@@ -463,6 +488,8 @@ class FakeModelClient(_GuardedClient):
         *,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        reasoning_tokens: int = 0,
         finish_reason: str | None = "stop",
         limiter: ConcurrencyLimiter | None = None,
         sleep: Callable[[float], None] = time.sleep,
@@ -472,6 +499,8 @@ class FakeModelClient(_GuardedClient):
         self._finish_reason = finish_reason
         self._prompt_tokens = prompt_tokens
         self._completion_tokens = completion_tokens
+        self._cached_tokens = cached_tokens
+        self._reasoning_tokens = reasoning_tokens
 
     def _send(self, request: ModelRequest) -> _Completion:
         content = self._content
@@ -489,6 +518,7 @@ class FakeModelClient(_GuardedClient):
         return _Completion(
             content, "fake", self._finish_reason, self._prompt_tokens, self._completion_tokens,
             self._prompt_tokens + self._completion_tokens,
+            cached_tokens=self._cached_tokens, reasoning_tokens=self._reasoning_tokens,
         )
 
 

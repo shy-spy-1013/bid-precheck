@@ -28,10 +28,10 @@ from .stage1_prompts import (
     STAGE1_SWITCHES_SYSTEM_PROMPT, STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT,
     TenderSwitchesDraft, UnitPriceLimitDraft, UnitPriceLimitsOutput,
     AddendumExtractionOutput, CheckpointDraft, DeadlineDraft, LotLimitDraft,
-    RescueExtractionOutput, SegmentExtractionOutput, SourceRefDraft,
+    RescueExtractionOutput, SegmentExtractionOutput, SourceRefDraft, segment_doc_ids,
 )
 
-_CHAPTER = re.compile(r"^\s*第\s*[一二三四五六七八九十百〇零\d]+\s*(?:章|节|部分)", re.M)
+_CHAPTER = re.compile(r"^\s*第\s*[一二三四五六七八九十百〇零\d]+\s*(?:章|部分)", re.M)
 _SYMBOL = re.compile("[★▲]")
 _SWITCH_PAGE = re.compile("前附表|投标邀请|招标公告|进口产品|特殊要求|信用中国|联合体|投标产品的资质要求|资格审查材料")
 _UNIT_HEADER = re.compile(r"最高限制单价|最高限单价|控制单价|限价单价|最高投标限价单价|单价限价")
@@ -117,10 +117,11 @@ def build_segments(
         # 单页本身超限才切页内文字，所有片段沿用原页号，出处始终对照完整原页。
         for pos in range(0, len(page.text), max_chars):
             part = replace(page, text=page.text[pos:pos + max_chars])
-            if current and (len(current) >= max_pages or size >= target_chars or size + len(part.text) > max_chars
-                            or _CHAPTER.search(part.text)):
+            new_chapter = _CHAPTER.search(part.text)
+            if current and (new_chapter or len(current) >= max_pages or size >= target_chars
+                            or size + len(part.text) > max_chars):
                 segments.append(current)
-                current = current[-overlap_pages:] if overlap_pages else []
+                current = current[-overlap_pages:] if overlap_pages and not new_chapter else []
                 size = sum(len(p.text) for p in current)
                 while current and size + len(part.text) > max_chars:
                     size -= len(current.pop(0).text)
@@ -138,22 +139,28 @@ def scan_key_symbol_pages(pages: Iterable[TenderPageInput]) -> dict[tuple[UUID, 
     }
 
 
-def _wrap(p: TenderPageInput) -> str:
+@dataclass(frozen=True)
+class _TenderPrompt:
+    text: str
+    doc_ids: dict[str, UUID]
+
+
+def _wrap(p: TenderPageInput, alias: str | None = None) -> str:
     return wrap_untrusted_document(
-        p.text, tag="untrusted_tender_page", attrs={"doc_id": str(p.doc_id), "page": p.page_no}
+        p.text, tag="untrusted_tender_page", attrs={"doc_id": alias or str(p.doc_id), "page": p.page_no}
     )
 
 
 def _switches_prompt(pages: Iterable[TenderPageInput]) -> str:
-    # 先给命中项目约定的页面留位置，再补前 18 页。预算包含转义和外层标签。
+    # 先给命中项目约定的页面留位置，再补前 10 页。预算包含转义和外层标签。
     priority, front = [], []
     for page in pages:
         if _SWITCH_PAGE.search(re.sub(r"\s+", "", page.text)):
             priority.append(page)
-        elif page.page_no <= 18:
+        elif page.page_no <= 10:
             front.append(page)
     parts = []
-    remaining = 28000
+    remaining = 14000
     for page in priority + front:
         text = page.text[:remaining]
         part = _wrap(replace(page, text=text))
@@ -392,13 +399,20 @@ class _SegmentRun:
             if self.on_cost:
                 self.on_cost(amount)
 
-    def call(self, system, prompt, schema, purpose, *, max_tokens=None):
+    def call(self, system, prompt: str | _TenderPrompt, schema, purpose, *, max_tokens=None,
+             reasoning_effort=None, cache_key: str | None = None):
         self.check_stop()
+        doc_ids = None
+        if isinstance(prompt, _TenderPrompt):
+            doc_ids, prompt = prompt.doc_ids, prompt.text
+        request = ModelRequest(
+            tenant_id=self.tenant_id, system_prompt=system, user_prompt=prompt,
+            response_model=schema, purpose=purpose, max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort, cache_key=cache_key,
+        )
         try:
-            response = self.model_client.call(ModelRequest(
-                tenant_id=self.tenant_id, system_prompt=system, user_prompt=prompt,
-                response_model=schema, purpose=purpose, max_tokens=max_tokens,
-            ))
+            with segment_doc_ids(doc_ids):
+                response = self.model_client.call(request)
         except ModelOutputError as exc:
             self.charge(exc.cost_cny)
             self.check_stop()
@@ -410,7 +424,7 @@ class _SegmentRun:
         return response.parsed
 
     def outputs(self, segments, max_workers, system, prompt, schema, purpose, *, recover=False,
-                max_tokens=None, offset=0, total=None):
+                max_tokens=None, offset=0, total=None, cache_key: str | None = None):
         completed = offset
         if total is None:
             total = offset + len(segments)
@@ -431,7 +445,7 @@ class _SegmentRun:
                     if failed.is_set():
                         return  # 其他段已终止任务，不再发起重试或子段调用
                     try:
-                        out = self.call(system, content, schema, purpose, max_tokens=max_tokens)
+                        out = self.call(system, content, schema, purpose, max_tokens=max_tokens, cache_key=cache_key)
                         # 拆段重试后，只能引用实际送入该次请求的页。
                         results.append(({p.key for p in part}, out))
                         break
@@ -450,6 +464,12 @@ class _SegmentRun:
                     self.on_progress(completed, total)
             return results
 
+        if len(segments) >= 2 and max_workers > 1:
+            # 首段（含重试和二分）完成后才提交其余段，共享已预热的前缀。
+            first = extract(segments[0])
+            self.check_stop()
+            yield from first
+            segments = segments[1:]
         for results in _extract_segments(segments, extract, max_workers, self.check_stop, failed):
             self.check_stop()
             yield from results
@@ -457,6 +477,7 @@ class _SegmentRun:
 
 def extract_tender_documents(
     pages: Iterable[TenderPageInput], *, tenant_id: UUID | str, model_client: ModelClient,
+    switches_reasoning_effort: str | None = None,
     should_stop: Callable[[], bool] = lambda: False,
     on_progress: Callable[[int, int], None] | None = None,
     on_cost: Callable[[Decimal], None] | None = None,
@@ -483,7 +504,8 @@ def extract_tender_documents(
         for attempt in range(2):
             try:
                 switches = run.call(STAGE1_SWITCHES_SYSTEM_PROMPT, switch_pages, TenderSwitchesDraft,
-                                    "stage1_extract_switches", max_tokens=4096)
+                                    "stage1_extract_switches", max_tokens=4096,
+                                    reasoning_effort=switches_reasoning_effort)
                 break
             except ModelError as exc:
                 if attempt == 0 and isinstance(exc, ModelOutputError):
@@ -525,11 +547,22 @@ def extract_tender_documents(
                 covered_key.update(keys)
 
     def prompt(segment):
-        return "\n".join([switches_xml, *map(_wrap, segment)])
+        # 每次二分都按本次实际发送的文档重新编号。
+        aliases = {}
+        parts = [switches_xml]
+        for p in segment:
+            alias = aliases.setdefault(p.doc_id, f"D{len(aliases) + 1}")
+            parts.append(_wrap(p, alias))
+        return _TenderPrompt("\n".join(parts), {alias: doc for doc, alias in aliases.items()})
+
+    def cache_key(purpose):
+        payload = json.dumps([str(tenant_id), purpose, switches_xml], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()[:32]
 
     for allowed, out in run.outputs(
         segments, max_workers, STAGE1_SEGMENT_SYSTEM_PROMPT, prompt, SegmentExtractionOutput,
         "stage1_extract_segment", recover=True, total=len(segments) + len(price_segments),
+        cache_key=cache_key("stage1_extract_segment"),
     ):
         collect(out.checkpoints)
         for limit in out.lot_limits:
@@ -559,7 +592,7 @@ def extract_tender_documents(
         for allowed, out in run.outputs(
             price_segments, max_workers, STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, prompt,
             UnitPriceLimitsOutput, "stage1_unit_price_limits", recover=True, max_tokens=16384,
-            offset=len(segments),
+            offset=len(segments), cache_key=cache_key("stage1_unit_price_limits"),
         ):
             for item in out.items:
                 if (item.source_doc_id, item.source_page) not in allowed:
@@ -577,12 +610,15 @@ def extract_tender_documents(
         if key in covered:
             continue
         doc, page = key
-        context = [_wrap(originals[doc, i]) for i in range(page - 1, page + 2) if (doc, i) in originals]
-        prompt = f"{switches_xml}\n目标文件 {doc} 第 {page} 页，符号行如下：\n"
-        prompt += _wrap(replace(originals[key], text="\n".join(lines))) + "\n上下文：\n" + "\n".join(context)
+        context = [_wrap(originals[doc, i], "D1") for i in range(page - 1, page + 2) if (doc, i) in originals]
+        target = _wrap(replace(originals[key], text="\n".join(lines)), "D1")
+        rescue_prompt = _TenderPrompt(
+            f"{switches_xml}\n目标文件 D1 第 {page} 页，符号行如下：\n{target}\n上下文：\n" + "\n".join(context),
+            {"D1": doc},
+        )
         explained = set()
         try:
-            rescue = run.call(STAGE1_RESCUE_SYSTEM_PROMPT, prompt, RescueExtractionOutput, "stage1_rescue_symbols")
+            rescue = run.call(STAGE1_RESCUE_SYSTEM_PROMPT, rescue_prompt, RescueExtractionOutput, "stage1_rescue_symbols")
             collect(rescue.checkpoints, target=key)
             explained = {_normalized(x.excerpt) for x in rescue.skipped_legends if x.page == page}
         except ModelError:

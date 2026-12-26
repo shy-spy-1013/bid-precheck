@@ -26,7 +26,8 @@ from bid_precheck.stage3_prompts import (
 )
 from bid_precheck.stage3_reviewer import review_single_checkpoint
 from bid_precheck.stage3_segment_scan import (
-    batch_queries, build_indexed_pages, fuse_s6a_with_llm, fuse_three_way, scan_bid_segments, segment_pages,
+    batch_queries, build_indexed_pages, build_scan_user_prompt, fuse_s6a_with_llm, fuse_three_way,
+    scan_bid_segments, segment_pages,
 )
 from bid_precheck.worker import JobContext, QuoteItemDraft, ReviewWorker, make_stage3_handlers
 
@@ -35,7 +36,8 @@ from bid_precheck.worker import JobContext, QuoteItemDraft, ReviewWorker, make_s
 def settings():
     return Settings(_env_file=None, app_web_password="test", s3_access_key="test", s3_secret_key="test",
                     llm_input_price_cny_per_1m=D(1000), llm_output_price_cny_per_1m=0,
-                    llm_max_retries=0, stage3_llm_segment_scan_enabled=True, stage3_retrieval_top_k=10)
+                    llm_max_retries=0, stage3_llm_segment_scan_enabled=True, stage3_retrieval_top_k=10,
+                    stage3_full_bid_prefix_enabled=False, stage3_batch_review_enabled=False)
 
 
 DOC = str(uuid4())
@@ -106,6 +108,60 @@ def test_切段与批次():
     batches = batch_queries([CP] * 15)
     assert [len(b) for b in batches] == [14, 1]
     assert batches[0][-1][0] == "C14" and batches[1][0][0] == "C01"
+
+
+def test_同段预热成功后才并行并复用前缀(settings, monkeypatch):
+    from bid_precheck import stage3_segment_scan as scan
+
+    queries = [dict(CP, id=uuid4(), summary=f"要点{i}") for i in range(3)]
+    pages = [page(1)]
+    segment, = segment_pages(build_indexed_pages(pages))
+    prefix = build_scan_user_prompt(segment, batch_queries(queries)[0]).split("<checkpoint ")[0]
+    assert prefix.index("【投标文件页面片段】") < prefix.index("<bid_page ") < prefix.index("【检查要点列表】")
+    requests, charges = [], []
+    warm_done, parallel = Event(), Barrier(2)
+    original_wait = scan.wait
+
+    def wait(pending, **kwargs):
+        # 协调线程每次已填满可用槽位后才 wait，连预热重试时也只能有一条在途。
+        if not warm_done.is_set():
+            assert len(pending) == 1
+        return original_wait(pending, **kwargs)
+
+    def respond(req):
+        requests.append(req)
+        if "要点0" in req.user_prompt:
+            return "bad" if len(requests) == 1 else '{"matches":[]}'
+        assert warm_done.is_set()
+        parallel.wait(timeout=5)
+        return '{"matches":[]}'
+
+    def charge(amount):
+        charges.append(amount)
+        if len(charges) == 2:
+            warm_done.set()
+
+    monkeypatch.setattr(scan, "wait", wait)
+    scan_bid_segments(pages, queries, tenant_id="租户", max_workers=3, query_batch_size=1,
+                      model_client=FakeModelClient(settings, respond, prompt_tokens=2),
+                      on_cost=charge, reasoning_effort="minimal")
+    assert charges == [D(".002")] * 4
+    assert all(r.user_prompt.startswith(prefix) and r.reasoning_effort == "minimal" for r in requests)
+    key, = {r.cache_key for r in requests}
+    assert re.fullmatch(r"[a-f0-9]{32}", key)
+
+
+def test_分段键稳定且隔离租户段号与页文本(settings):
+    def keys(tenant, text):
+        requests = []
+        model = FakeModelClient(settings, lambda req: requests.append(req) or '{"matches":[]}')
+        scan_bid_segments([page(1, text), page(2, text)], [CP], tenant_id=tenant,
+                          model_client=model, max_pages=1, max_workers=1)
+        return [req.cache_key for req in requests]
+
+    original = keys("甲", TEXT)
+    assert original == keys("甲", TEXT)
+    assert len(set(original + keys("乙", TEXT) + keys("甲", TEXT + "修改"))) == 6
 
 
 def test_不透明编号过滤跨段命中按页序去重(settings):
@@ -182,7 +238,7 @@ def test_截标日与混合引文(settings, deadline, expected):
     result = review_single_checkpoint(CP, [page(1)], tenant_id="t", bid_deadline=deadline,
                                       model_client=FakeModelClient(settings, reply))
     attr = f' bid_deadline="{expected}"' if expected else ""
-    assert prompts[0].startswith(f'<checkpoint severity="red"{attr}>')
+    assert prompts[0].endswith(f'<checkpoint severity="red"{attr}>{CP["summary"]}</checkpoint>')
     assert result.findings == []  # 第一条正文已核实，第二条未送入不再触发转人工
     assert all(s in STAGE3_CHECKPOINT_SYSTEM_PROMPT for s in ("严禁判 pass", "bid_deadline", "笼统承诺", "目录"))
 

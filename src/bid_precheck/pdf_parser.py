@@ -472,6 +472,7 @@ def make_native_parse_handler(
                         local_pdf, page["page_no"], tenant_id=ctx.tenant_id, vlm_client=vlm_client,
                         dpi=settings.vlm_render_dpi, header_crop_ratio=opts.header_crop_ratio,
                         footer_crop_ratio=opts.footer_crop_ratio,
+                        reasoning_effort=settings.stage3_vlm_reasoning_effort,
                     )
         except ObjectNotFoundError as e:
             raise PageFastFail(MISSING_PDF) from e

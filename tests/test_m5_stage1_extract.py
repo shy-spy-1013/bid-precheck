@@ -99,9 +99,9 @@ def test_阶段一提示词指纹():
         STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, STAGE1_ADDENDUM_SYSTEM_PROMPT,
     )] == [
         "b8a066648e1c25d99323dd719eb68920f137edb1eb02351cea32b406b2529293",
-        "ce5cdfbfa56b21b304d3707da1dd396590cd38bac433d696c3a664aa45647b3e",
-        "b1efcb5045345d940db6f664a8728536eb935feccfabae221c815c1bed8b4fe1",
-        "0243fd062cbdf362ff14220953d66755436766965f353fd5dcbbde1c6d6d82fb",
+        "8eaad06e9edb3a0236a1fa4b40b9a76e06a8a32bfe6901e2a3788cd2b4922a03",
+        "95204f6d8bfd5d4beb2df47bdace6b97c67d94842e87afe89b8c5dd224dfd118",
+        "053bd59f3c3e9a5b6af7350dd48e8d58e10a9a27d93ff63ef18d4dffb9a8b289",
         "b1fbc7bd843df472399d543101f6ea7e5ca0263528a9adc2412e2a98d03371cf",
     ]
 
@@ -141,16 +141,17 @@ def test_总开关只提一次并贯穿各段与补捞且不影响目录():
             return json.dumps(switches)
         return json.dumps(output() if 'page="1"' in request.user_prompt else dict(checkpoints=[]))
 
-    pages = [page(1, TEXT), page(18, "须知"), page(19, "普通正文"), page(20, "信 用 中 国" + STAR),
+    pages = [page(1, TEXT), page(10, "须知"), page(11, "普通正文"), page(20, "信 用 中 国" + STAR),
              page(21, "进口产品</untrusted_tender_page>"), page(22, "前附表", status="fast_fail")]
     result = extract_tender_documents(pages, tenant_id=DOC, model_client=fake(respond, switches=respond),
-                                      max_workers=1, max_pages=1)
+                                      max_workers=1, max_pages=1, switches_reasoning_effort="none")
     first, *others = requests
+    assert first.reasoning_effort == "none" and all(r.reasoning_effort is None for r in others)
     assert first.purpose == "stage1_extract_switches" and first.response_model is TenderSwitchesDraft
     assert first.max_tokens == 4096
     assert first.system_prompt == STAGE1_SWITCHES_SYSTEM_PROMPT
     selected = ElementTree.fromstring(f"<pages>{first.user_prompt}</pages>")
-    assert sorted(p.get("page") for p in selected) == ["1", "18", "20", "21"]
+    assert [p.get("page") for p in selected] == ["20", "21", "1", "10"]
     assert [r.purpose for r in others] == ["stage1_extract_segment"] * 5 + ["stage1_rescue_symbols"]
     for request in others:
         block = ElementTree.fromstring(request.user_prompt.splitlines()[0])
@@ -169,7 +170,7 @@ def test_总开关长页预算含转义且标签完整():
     from bid_precheck.stage1_extractor import _switches_prompt
 
     prompt = _switches_prompt([page(1, "&<>" * 15000), page(26, "前附表 允许进口产品")])
-    assert 27990 <= len(prompt) <= 28000
+    assert 13990 <= len(prompt) <= 14000
     assert {p.get("page") for p in ElementTree.fromstring(f"<pages>{prompt}</pages>")} == {"1", "26"}
 
 
@@ -325,7 +326,7 @@ def test_分章分页重叠与多文件扫描():
     pages = [page(1, "序言"), page(2, " "), page(3, "丢弃★", status="fast_fail"),
              page(4, "第一章 资格\n★ 证书\n▲ 响应"), page(5, "第2部分 技术"), page(1, "▲价格", other)]
     segments = build_segments(pages)
-    assert [[p.page_no for p in s] for s in segments] == [[1], [1, 4], [4, 5, 1]]
+    assert [[p.page_no for p in s] for s in segments] == [[1], [4], [5, 1]]
     assert scan_key_symbol_pages(pages) == {(DOC, 4): ["★ 证书", "▲ 响应"], (other, 1): ["▲价格"]}
     pages = [page(i, str(i) * 4) for i in range(1, 6)]
     assert [[p.page_no for p in s] for s in build_segments(pages, target_chars=8, max_chars=12)] == [
@@ -334,6 +335,13 @@ def test_分章分页重叠与多文件扫描():
     pieces = build_segments([page(9, "A" * 25)], target_chars=8, max_chars=10)
     assert [len(s[0].text) for s in pieces] == [10, 10, 5]
     assert all(s[0].key == (DOC, 9) for s in pieces)
+
+
+def test_节不强切且章边界优先于同章重叠():
+    pages = [page(1, "第一章"), page(2, "第 2 节"), page(3, "第三节"), page(4, "第 2 部分"), page(5, "正文")]
+    assert build_segments(pages) == [pages[:3], pages[3:]]
+    assert build_segments(pages, max_pages=2) == [pages[:2], pages[1:3], pages[3:]]
+    assert build_segments(pages[:3], max_chars=8) == [pages[:2], pages[1:3]]
 
 
 def test_稀疏技术表每段至多六页且保留重叠():
@@ -356,15 +364,16 @@ def test_格式错误原样重试一次并逐次计费():
     assert progress == [(0, 1), (1, 1)] and len(result.checkpoints) == 1
 
 
-def test_连续格式错误递归二分并发按原段报进度按页序合并():
+def test_首段连续格式错误递归二分完成预热再提交后段():
     pages = [page(n, TEXT) for n in range(1, 6)]
     charges, progress, calls = [], [], []
-    second_done = threading.Event()
+    keys = set()
 
     def answer(request):
         nums = tuple(map(int, re.findall(r'page="(\d+)"', request.user_prompt)))
-        if nums[0] == 1:
-            assert second_done.wait(4)
+        keys.add(request.cache_key)
+        if nums == (4, 5):
+            assert progress == [(0, 2), (1, 2)]
         calls.append(nums)
         if len(nums) > 1 and nums[0] < 4:
             return "{}"
@@ -372,13 +381,13 @@ def test_连续格式错误递归二分并发按原段报进度按页序合并()
 
     def report(done, total):
         progress.append((done, total))
-        if done:
-            second_done.set()
 
     result = extract_tender_documents(pages, tenant_id=DOC, model_client=fake(answer), max_pages=4,
                                       max_workers=2, on_progress=report, on_cost=charges.append)
-    assert calls == [(4, 5), (1, 2, 3, 4), (1, 2, 3, 4), (1, 2), (1, 2), (1,), (2,),
-                     (3, 4), (3, 4), (3,), (4,)]
+    assert calls == [(1, 2, 3, 4), (1, 2, 3, 4), (1, 2), (1, 2), (1,), (2,),
+                     (3, 4), (3, 4), (3,), (4,), (4, 5)]
+    key, = keys
+    assert re.fullmatch("[a-f0-9]{32}", key)
     assert progress == [(0, 2), (1, 2), (2, 2)]
     assert charges == [Decimal(".001")] * (1 + len(calls)) and result.cost_cny == sum(charges)
     assert [row["summary"] for row in result.checkpoints] == [f"要求{n}" for n in range(1, 6)]
@@ -410,12 +419,14 @@ def test_并发格式错误时取消结清在途费用且不重试():
     charges, progress = [], []
 
     def answer(request):
+        if 'page="1"' in request.user_prompt:
+            return json.dumps(output())
         started.wait()
         return "{}"
 
     def charge(amount):
         charges.append(amount)
-        if len(charges) > 1:
+        if len(charges) > 2:
             stopped.set()
 
     with pytest.raises(ExtractionStopped):
@@ -423,8 +434,8 @@ def test_并发格式错误时取消结清在途费用且不重试():
                                  model_client=fake(answer), max_workers=2, max_pages=1,
                                  should_stop=stopped.is_set, on_cost=charge,
                                  on_progress=lambda *args: progress.append(args))
-    assert charges == [Decimal(".001")] * 3
-    assert progress == [(0, 3)]
+    assert charges == [Decimal(".001")] * 4
+    assert progress == [(0, 3), (1, 3)]
 
 
 @pytest.mark.parametrize("schema,field,payload", [
@@ -640,7 +651,7 @@ def test_隔离校验去重合并与费用():
     result, reqs = extract(pages, first, second, max_workers=1, on_progress=lambda *args: progress.append(args))
     assert progress == [(0, 2), (1, 2), (2, 2)] and result.cost_cny == Decimal("0.003")
     assert [r.purpose for r in reqs] == ["stage1_extract_segment"] * 2
-    assert f'<untrusted_tender_page doc_id="{DOC}" page="1">' in reqs[0].user_prompt
+    assert '<untrusted_tender_page doc_id="D1" page="1">' in reqs[0].user_prompt
     assert "&lt;/untrusted_tender_page&gt;" in reqs[1].user_prompt
     assert len(result.checkpoints) == 1
     row, = result.checkpoints
@@ -653,6 +664,105 @@ def test_隔离校验去重合并与费用():
     assert result.quote_correction_override["purpose"] == "display_only"
 
 
+def test_短号仅还原出处且兼容同一响应中的真实编号():
+    other = uuid4()
+    pages = [page(1, TEXT), page(2, "续页"), page(1, TEXT + "\n控制单价 1 10.00", other),
+             page(2, STAR + "\n" + DEADLINE, other)]
+    data = output("D2")
+    data["checkpoints"] = [cp(ref("D1"), ref(other), summary="核查 D1 与 D2 的限价")]
+    data["lot_limits"][0]["unit_price_limits"] = [unit_entry(source_doc_id="D1")]
+    data["candidate_bid_deadline"]["source_page"] = 2
+    data["outline_items"][0]["source_doc_id"] = "D1"
+    data["outline_items"][1]["doc_id"] = data["outline_items"][1].pop("source_doc_id")
+    prices = dict(items=[unit_entry(source_doc_id="D1", item_name="开关")])
+    rescue = dict(checkpoints=[cp(ref("D1", n=2, quote=STAR), summary="原厂售后承诺")])
+    result, requests = extract(pages, data, prices, rescue)
+    assert [r.purpose for r in requests] == [
+        "stage1_extract_segment", "stage1_unit_price_limits", "stage1_rescue_symbols",
+    ]
+    assert [re.findall(r'doc_id="([^"]+)"', r.user_prompt) for r in requests] == [
+        ["D1", "D1", "D2", "D2"], ["D1"], ["D1", "D1", "D1"],
+    ]
+    assert all(str(DOC) not in r.user_prompt and str(other) not in r.user_prompt for r in requests)
+    main, rescued = result.checkpoints
+    assert main["summary"] == main["structured_spec_json"]["requirement"] == "核查 D1 与 D2 的限价"
+    assert [r["doc_id"] for r in main["source_refs_json"]] == [str(DOC), str(other)]
+    assert rescued["summary"] == "原厂售后承诺"
+    assert rescued["source_refs_json"][0]["doc_id"] == str(other)
+    limit, = result.lot_limits
+    assert limit.source_doc_id == other
+    assert [u.source_doc_id for u in limit.unit_price_limits] == [DOC, other]
+    assert result.candidate_bid_deadline.isoformat() == DEADLINE + "+08:00"
+    assert [c["source_doc_id"] for c in result.outline_json["chapters"]] == [str(DOC), str(other)]
+
+
+@pytest.mark.parametrize("field", ["checkpoints", "lot_limits", "candidate_bid_deadline", "outline_items"])
+def test_幻觉短号拒绝且调用结束后严格校验真编号(field):
+    invalid = output("D1")
+    invalid[field] = output("D99")[field]
+    with pytest.raises(ModelOutputError):
+        extract([page(1, TEXT)], invalid, invalid)
+    with pytest.raises(ValidationError):
+        SourceRefDraft.model_validate_json(json.dumps(ref("D1")))
+    with pytest.raises(ValidationError):
+        SegmentExtractionOutput.model_validate_json(json.dumps(output("D1")))
+
+
+def test_二分后短号按子段重新分配():
+    other = uuid4()
+    success = dict(checkpoints=[cp(ref("D1"))])
+    result, requests = extract([page(1, TEXT), page(1, TEXT, other)], {}, {}, success, success)
+    assert [re.findall(r'doc_id="([^"]+)"', r.user_prompt) for r in requests] == [
+        ["D1", "D2"], ["D1", "D2"], ["D1"], ["D1"],
+    ]
+    merged, = result.checkpoints
+    assert [r["doc_id"] for r in merged["source_refs_json"]] == [str(DOC), str(other)]
+
+
+def test_并发段短号隔离且按原序交付():
+    docs = [uuid4() for _ in range(3)]
+    barrier = threading.Barrier(2, timeout=4)
+    progress, keys = [], []
+
+    def answer(request):
+        keys.append(request.cache_key)
+        if 'page="1"' not in request.user_prompt:
+            assert progress == [(0, 3), (1, 3)]
+            barrier.wait()
+        n = int(re.search(r'page="(\d+)"', request.user_prompt)[1])
+        return json.dumps(dict(checkpoints=[cp(ref("D1", n), summary=f"要求{n}")]))
+
+    result = extract_tender_documents(
+        [page(n, TEXT, doc) for n, doc in enumerate(docs, 1)], tenant_id=DOC, model_client=fake(answer),
+        max_pages=1, max_workers=2, on_progress=lambda *args: progress.append(args),
+    )
+    assert [c["source_refs_json"][0]["doc_id"] for c in result.checkpoints] == list(map(str, docs))
+    assert len(keys) == 3 and len(set(keys)) == 1 and re.fullmatch("[a-f0-9]{32}", keys[0])
+    with pytest.raises(ValidationError):
+        SourceRefDraft.model_validate_json(json.dumps(ref("D1")))
+
+
+def test_分段缓存按租户用途和总开关隔离():
+    def keys(tenant, switches):
+        requests = []
+
+        def reply(req):
+            requests.append(req)
+            return '{"checkpoints":[]}' if req.purpose == "stage1_extract_segment" else '{"items":[]}'
+
+        extract_tender_documents(
+            [page(1, "控制单价 2 10.00")], tenant_id=tenant,
+            model_client=fake(reply, switches=json.dumps(switches)),
+        )
+        return [req.cache_key for req in requests]
+
+    base = keys("租户甲", {})
+    assert base == keys("租户甲", {"allow_import": "unknown"})
+    assert len(base) == len(set(base)) == 2 and all(re.fullmatch("[a-f0-9]{32}", k) for k in base)
+    assert set(base).isdisjoint(keys("租户乙", {}))
+    assert set(base).isdisjoint(keys("租户甲", {"allow_import": "yes"}))
+
+
 def test_并发乱序返回按原序合并并实时计费(monkeypatch):
     pages = [page(i, TEXT) for i in range(1, 6)]
     first_done = threading.Event()
@@ -661,9 +771,10 @@ def test_并发乱序返回按原序合并并实时计费(monkeypatch):
 
     def answer(request):
         n = int(re.search(r'page="(\d+)"', request.user_prompt)[1])
-        if parallel and n <= 3:
+        if parallel and 2 <= n <= 4:
+            assert progress[1] == (1, 5)
             barrier.wait()
-            if n == 1:
+            if n == 2:
                 assert first_done.wait(4)
         data = output()
         data["checkpoints"].append(cp(ref(n=n), summary=f"要求{n}"))
@@ -675,7 +786,7 @@ def test_并发乱序返回按原序合并并实时计费(monkeypatch):
 
     def report(done, total):
         progress.append((done, total))
-        if done:
+        if done > 1:
             first_done.set()
 
     def run(**kwargs):
@@ -704,6 +815,8 @@ def test_并发异常和取消停止补位且结清在途费用(failure):
     charges, workers, calls = [], [], []
 
     def answer(request):
+        if 'page="1"' in request.user_prompt:
+            return json.dumps(output())
         workers.append(threading.current_thread())
         calls.append(int(re.search(r'page="(\d+)"', request.user_prompt)[1]))
         barrier.wait()
@@ -720,9 +833,9 @@ def test_并发异常和取消停止补位且结清在途费用(failure):
                                  model_client=fake(answer), should_stop=stopped.is_set,
                                  on_cost=charges.append, target_chars=1, overlap_pages=0, max_workers=2)
     attempts = 2 if failure is ModelOutputError else 1
-    assert sorted(calls) == [1] * attempts + [2] * attempts
+    assert sorted(calls) == [2] * attempts + [3] * attempts
     assert len(set(workers)) == 2 and all(not t.is_alive() for t in workers)
-    assert charges == [Decimal("0.001")] * (1 if failure is ModelTransientError else 1 + len(calls))
+    assert charges == [Decimal("0.001")] * (2 if failure is ModelTransientError else 2 + len(calls))
 
 
 def test_并发失败仍记录另一在途成功段():
@@ -732,6 +845,8 @@ def test_并发失败仍记录另一在途成功段():
 
     def answer(request):
         if 'page="1"' in request.user_prompt:
+            return json.dumps(output())
+        if 'page="2"' in request.user_prompt:
             barrier.wait()
             assert released.wait(4)
             return json.dumps(output())
@@ -741,15 +856,15 @@ def test_并发失败仍记录另一在途成功段():
 
     def charge(amount):
         charges.append(amount)
-        if len(charges) > 1:
+        if len(charges) > 2:
             released.set()
 
     with pytest.raises(ModelOutputError):
-        extract_tender_documents([page(1, TEXT), page(2, TEXT)], tenant_id=DOC,
+        extract_tender_documents([page(1, TEXT), page(2, TEXT), page(3, TEXT)], tenant_id=DOC,
                                  model_client=fake(answer), on_cost=charge, target_chars=1,
                                  on_progress=lambda *args: progress.append(args), overlap_pages=0)
-    assert charges == [Decimal("0.001")] * 4
-    assert progress == [(0, 2), (1, 2)]
+    assert charges == [Decimal("0.001")] * 5
+    assert progress == [(0, 3), (1, 3), (2, 3)]
 
 
 def test_补捞上下文及原文核对():
@@ -939,15 +1054,19 @@ def test_集成_手改摘要后双审和跨页核查只用新要求(client, stag
     assert_revised_review(saved, spec["requirement"])
 
 
-def test_集成_拆解确认与版本全流程(client, stage_db, superuser):
+def test_集成_拆解确认与版本全流程(client, stage_db, superuser, monkeypatch):
     base, doc = upload(client)
     assert client.get(base + "/outline/export?format=docx").status_code == 409
     job = queue(client, base)
     assert client.post(base + "/tender-extractions").status_code == 409
     payload = output(doc)
     payload["lot_limits"][0]["unit_price_limits"] = [unit_entry(source_doc_id=doc)]
-    worker = ReviewWorker(stage_db, tender_model_client=fake(json.dumps(payload), switches='{"allow_import":"yes"}'))
+    monkeypatch.setenv("STAGE1_SWITCHES_REASONING_EFFORT", "none")
+    switches = []
+    model = fake(json.dumps(payload), switches=lambda r: switches.append(r) or '{"allow_import":"yes"}')
+    worker = ReviewWorker(stage_db, tender_model_client=model)
     assert worker.run_once()
+    assert [r.reasoning_effort for r in switches] == ["none"]
     done = client.get(job).json()
     assert done["status"] == "completed" and Decimal(done["cost_cny"]) == Decimal(".002")
     assert done["pages_done"] == done["pages_total"] == done["segments_done"] == done["segments_total"] == 1
@@ -1464,19 +1583,28 @@ def test_分项限价拆单页后逐批核验出处与单包回退():
     assert not extract(pages, dict(checkpoints=[]), dict(items=[unit_entry()]))[0].lot_limits
 
 
-def test_分项清单两批并行返回仍按页序合并():
+def test_分项清单首批预热后两批并行返回仍按页序合并():
     barrier = threading.Barrier(2, timeout=4)
     pages = [page(1, TEXT + "\n控制单价 1 10.00"), page(2, "2 20.00"), page(3, "3 30.00")]
+    pages.extend([page(4, "4 40.00"), page(5, "5 50.00")])
+    requests, progress = [], []
 
     def answer(request):
+        requests.append(request)
         if request.purpose == "stage1_extract_segment":
             return json.dumps(output())
-        barrier.wait()
         numbers = re.findall(r'page="(\d+)"', request.user_prompt)
+        if numbers[0] != "1":
+            assert progress[-1] == (2, 4)
+            barrier.wait()
         return json.dumps(dict(items=[unit_entry(source_page=int(n)) for n in numbers]))
 
-    result = extract_tender_documents(pages, tenant_id=uuid4(), model_client=fake(answer), max_workers=2)
-    assert [u.source_page for u in result.lot_limits[0].unit_price_limits] == [1, 2, 3]
+    result = extract_tender_documents(pages, tenant_id=uuid4(), model_client=fake(answer), max_workers=2,
+                                      on_progress=lambda *args: progress.append(args))
+    assert [u.source_page for u in result.lot_limits[0].unit_price_limits] == [1, 2, 3, 4, 5]
+    price_key, = {req.cache_key for req in requests[1:]}
+    assert re.fullmatch("[a-f0-9]{32}", price_key) and price_key != requests[0].cache_key
+    assert progress == [(i, 4) for i in range(5)]
 
 
 @pytest.mark.parametrize("extra", [{}, dict(condition=None, requirement=None, scope=None, proof_required=None)])

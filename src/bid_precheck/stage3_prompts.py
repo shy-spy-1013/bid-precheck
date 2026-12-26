@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BeforeValidator, Field, ValidationInfo, field_validator
+from pydantic import BeforeValidator, Field, ValidationInfo, field_validator, model_validator
 
 from .stage1_prompts import DefaultList, LotCode, NonEmpty, PageInt, SourceRefDraft, _Draft
 
@@ -86,6 +86,34 @@ STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT = """你是关键要点的反方复核员�
 只输出合法 JSON，gap 的 level 按要点严重级别填 "red" 或 "yellow"，pass 填 null：
 {"status":"pass|gap","level":null,"diff_reason":"复核依据","evidence_refs":[{"doc_id":"UUID","page":1,"quote":"原文摘录"}]}"""
 
+STAGE3_RED_PASS_RECHECK_TAIL_PROMPT = (
+    "【本轮模式：反方复核】请独立核对原文，不以初审结论为证据。"
+    "本轮仅按下列复核规则和 JSON 格式输出。\n" + STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT
+)
+
+_BATCH_GAP_RULE = (
+    "凡要求随标提供扫描件/证照/合同（evidence_doc）而投标仅写『暂未附/归档调取中/后补/详见附件』且全书可读页无实质材料、"
+    "或评分项缺明确列名的必含子项、或偏离表宣称『无偏离/满足』但正文技术参数/工期与要求明确冲突的，"
+    "必须直接判 gap，不得保守判 need_human；且引文必须逐字抄录 10–40 字连续原文。\n"
+)
+
+STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT = """【本轮模式：批量核查】
+对下列每一条要点独立执行上述单条核查规则，逐条严格对照原文，不得把其他条目的缺陷写入当前条目。
+核查资格门槛（含声明函行业划型、人数/金额阈值）、技术参数逐项数值比对、方案必含专节及必备证明材料（如彩色扫描件/独立证照）时，必须逐个数字、逐项子要素独立核对原文，严禁因批量任务稀释注意力或凭印象放行。
+""" + _BATCH_GAP_RULE + """按每个 <checkpoint> 外层 cid 原样逐条输出，每个 cid 恰好一次，不得遗漏、合并、重复或张冠李戴。
+status 为 pass 时 level 必须填 null。本轮只输出一个合法 JSON 对象，格式如下：
+{"results":[{"cid":"C01","status":"pass|gap|need_human","level":"red|yellow|need_human|null","diff_reason":"...","evidence_refs":[{"doc_id":"UUID","page":1,"quote":"原文摘录"}]}]}"""
+
+STAGE3_BATCH_RECHECK_TAIL_PROMPT = (
+    "【本轮模式：批量反方复核】不得锚定初审结论。对列表中的每一条独立执行以下复核规则。\n"
+    "核查资格门槛（含声明函行业划型、人数/金额阈值）、技术参数逐项数值比对、方案必含专节及必备证明材料（如彩色扫描件/独立证照）时，必须逐个数字、逐项子要素独立核对原文，严禁因批量任务稀释注意力或凭印象放行。\n"
+    + STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT.partition("只输出合法 JSON")[0]
+    + _BATCH_GAP_RULE
+    + """不得把其他条目的缺陷写入当前条目。按每个 <checkpoint> 外层 cid 原样逐条输出，每个 cid 恰好一次，不得遗漏、合并、重复或张冠李戴。
+只输出一个合法 JSON 对象，gap 的 level 按要点严重级别填 "red" 或 "yellow"。status 为 pass 时 level 必须填 null。
+{"results":[{"cid":"C01","status":"pass|gap","level":null,"diff_reason":"复核依据","evidence_refs":[{"doc_id":"UUID","page":1,"quote":"原文摘录"}]}]}"""
+)
+
 STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT = """你是投标文件「报价表数字提取助手」。
 你的唯一任务是从下方投标文件页面中，如实提取《开标一览表（报价表）》和《分项报价表》里的原始金额与大写文字，供后端确定性程序做算术与限价校验。
 
@@ -127,12 +155,29 @@ class CheckpointReviewOutput(_Draft):
     diff_reason: NonEmpty
     evidence_refs: DefaultList[SourceRefDraft] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_pass_level(cls, value: object) -> object:
+        if isinstance(value, dict) and value.get("status") == "pass":
+            level = value.get("level")
+            if isinstance(level, str) and level.strip().lower() in ("", "none", "null", "pass"):
+                return {**value, "level": None}
+        return value
+
     @field_validator("diff_reason", mode="before")
     @classmethod
     def default_pass_reason(cls, value: object, info: ValidationInfo) -> object:
         if info.data.get("status") == "pass" and (value is None or value == ""):
             return "投标文件已满足本条招标要求。"
         return value
+
+
+class CheckpointBatchItemOutput(CheckpointReviewOutput):
+    cid: NonEmpty
+
+
+class CheckpointBatchReviewOutput(_Draft):
+    results: list[CheckpointBatchItemOutput]
 
 
 def _decimal_str(value: object) -> str | None:

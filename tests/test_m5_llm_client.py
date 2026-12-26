@@ -51,7 +51,7 @@ REQUEST = ModelRequest("tenant-a", f"系统 {EMAIL}", f"{DOC} {PHONE}", Result, 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for name in Settings.model_fields:
-        if name.startswith("llm_"):
+        if name.startswith("llm_") or name.endswith("_reasoning_effort"):
             monkeypatch.delenv(name.upper(), raising=False)
 
 
@@ -76,14 +76,21 @@ def test_defaults_without_key_and_blank_keys():
             OpenAICompatibleModelClient(settings(llm_api_key=key))
 
 
-@pytest.mark.parametrize("value", ["", "minimal", "low", "medium", "high"])
+@pytest.mark.parametrize("value", ["", "none", "minimal", "low", "medium", "high"])
 def test_reasoning_effort_env(monkeypatch, value):
-    monkeypatch.setenv("LLM_REASONING_EFFORT", value)
-    assert settings().llm_reasoning_effort == (value or None)
+    names = [n for n in Settings.model_fields if n.endswith("_reasoning_effort")]
+    defaults = settings()
+    for name in names:
+        expected = None if name in {"llm_reasoning_effort", "stage3_vlm_reasoning_effort"} else "none"
+        assert getattr(defaults, name) == expected
+        monkeypatch.setenv(name.upper(), value)
+    config = settings()
+    assert all(getattr(config, n) == (value or None) for n in names)
 
 
 @pytest.mark.parametrize("invalid", [
     {"llm_reasoning_effort": "automatic"},
+    {"stage3_vlm_reasoning_effort": "automatic"}, {"llm_cached_input_price_cny_per_1m": "-1"},
     {"llm_timeout_seconds": 0.99}, {"llm_timeout_seconds": 601},
     {"llm_max_retries": -1}, {"llm_max_retries": 6},
     {"llm_global_max_concurrency": 0}, {"llm_global_max_concurrency": 129},
@@ -276,11 +283,77 @@ def test_wire_reasoning_billing_and_trace(caplog, total, extra, cost, reasoning)
     usage = {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": total, **extra}
     with wire(lambda req: response(usage=usage), pytest.fail) as client:
         result = client.call(REQUEST)
-    assert result.usage == ModelUsage(1000, 200, total, Decimal(cost))
+    assert result.usage == ModelUsage(1000, 200, total, Decimal(cost), reasoning_tokens=reasoning or 0)
     span, = spans(caplog)
     assert span["attributes"]["cost_cny"] == cost
-    assert span["attributes"].get("reasoning_tokens") == reasoning
+    assert span["attributes"]["reasoning_tokens"] == (reasoning or 0)
     assert_private(caplog)
+
+
+@pytest.mark.parametrize("cached,price,expected", [
+    (600, None, "0.0032"), (600, "0.5", "0.0023"), (600, "0", "0.0020"),
+    (1400, "0.5", "0.0017"),
+])
+def test_cached_billing_request_override_and_trace(caplog, cached, price, expected):
+    caplog.set_level(logging.INFO)
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return response(usage=dict(prompt_tokens=1000, completion_tokens=200, total_tokens=1200,
+                                   prompt_tokens_details=dict(cached_tokens=cached),
+                                   completion_tokens_details=dict(reasoning_tokens=80)))
+
+    with wire(handler, pytest.fail, llm_cached_input_price_cny_per_1m=price,
+              llm_reasoning_effort="high") as client:
+        request = replace(REQUEST, cache_key="scan:0a.B-1_2", reasoning_effort="none", purpose="scan")
+        result = client.call(request)
+    call, = calls
+    assert call.headers["X-Prompt-Cache-Id"] == request.cache_key
+    assert json.loads(call.content)["reasoning_effort"] == "none"
+    assert result.usage == ModelUsage(1000, 200, 1200, Decimal(expected), cached, 80)
+    span, = spans(caplog)
+    attrs = span["attributes"]
+    assert (attrs["purpose"], attrs["cached_tokens"], attrs["reasoning_tokens"]) == ("scan", cached, 80)
+    assert request.cache_key not in caplog.text
+    fake = FakeModelClient(client._settings, '{"page":7}', prompt_tokens=1000, completion_tokens=200,
+                           cached_tokens=cached, reasoning_tokens=80)
+    assert fake.call(request).usage == result.usage
+
+
+@pytest.mark.parametrize("bad", [True, -1, "600", 1.5, None])
+def test_malformed_usage_details_do_not_discount(bad):
+    usage = dict(prompt_tokens=1000, completion_tokens=200, total_tokens=1200,
+                 prompt_tokens_details=dict(cached_tokens=bad),
+                 completion_tokens_details=dict(reasoning_tokens=bad))
+    with wire(lambda req: response(usage=usage), pytest.fail, llm_cached_input_price_cny_per_1m=0) as client:
+        assert client.call(REQUEST).usage == ModelUsage(1000, 200, 1200, Decimal("0.0032"))
+
+
+def test_segment_cache_key_reaches_http_header():
+    from bid_precheck.stage3_segment_scan import scan_bid_segments
+
+    calls = []
+
+    def respond(req):
+        calls.append(req)
+        return response('{"matches":[]}')
+
+    with wire(respond, pytest.fail) as client:
+        scan_bid_segments([dict(document_id="doc", page_no=1, extracted_text=DOC)],
+                          [dict(id=i, summary=str(i)) for i in range(2)],
+                          tenant_id="tenant-a", model_client=client, query_batch_size=1)
+    assert len(calls) == 2
+    key, = {r.headers["X-Prompt-Cache-Id"] for r in calls}
+    assert key.isascii() and 1 <= len(key) <= 128 and "tenant-a" not in key and DOC not in key
+
+
+@pytest.mark.parametrize("key", ["x\r\nInjected:1", "x\n", "a" * 129, "中文", "a b"])
+def test_invalid_cache_key_never_sent(key):
+    calls = []
+    with wire(calls.append, pytest.fail) as client, pytest.raises(ModelConfigError):
+        client.call(replace(REQUEST, cache_key=key))
+    assert not calls
 
 
 def test_wire_retry_billing_trace_and_privacy(caplog):
@@ -302,6 +375,7 @@ def test_wire_retry_billing_trace_and_privacy(caplog):
     assert len(calls) == 3 and delays == [1, 2]
     for req in calls:
         assert req.method == "POST" and str(req.url) == "https://offline.invalid/v1/chat/completions"
+        assert "X-Prompt-Cache-Id" not in req.headers
         assert req.headers["authorization"] == f"Bearer {KEY}"
         assert req.extensions["timeout"]["read"] == 42
         assert json.loads(req.content) == {
@@ -321,6 +395,7 @@ def test_wire_retry_billing_trace_and_privacy(caplog):
     assert child["trace_id"] == parent.trace_id == outer["trace_id"]
     assert child["parent_span_id"] == parent.span_id
     assert child["attributes"] == {
+        "purpose": "generic", "cached_tokens": 0, "reasoning_tokens": 0,
         "prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125,
         "cost_cny": "0.0004", "retries": 2, "pii_redaction_count": 2,
     }

@@ -4,11 +4,12 @@ import hashlib
 import io
 import json
 import math
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal as D
-from threading import Event
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -37,13 +38,16 @@ from bid_precheck.retrieval import (
     _phrases, chunk_page_text, retrieve_candidate_pages, retrieve_vector_pages, tokenize_zh, upsert_page_chunks,
 )
 from bid_precheck.stage3_prompts import (
+    STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT,
     STAGE3_CHECKPOINT_SYSTEM_PROMPT, STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT,
-    STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT, STAGE3_VLM_PAGE_SYSTEM_PROMPT,
-    CheckpointReviewOutput, QuoteExtractOutput, VlmPageOutput,
+    STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT, STAGE3_RED_PASS_RECHECK_TAIL_PROMPT, STAGE3_VLM_PAGE_SYSTEM_PROMPT,
+    CheckpointBatchReviewOutput, CheckpointReviewOutput, QuoteExtractOutput, VlmPageOutput,
 )
 from bid_precheck.stage3_reviewer import (
     _format_bid_overview, _normalize_quote, build_manual_checklist_findings, check_expired_certificates,
-    compute_base_fingerprint, manual_scope, review_single_checkpoint,
+    build_static_bid_cache_key, checkpoint_tier, compute_base_fingerprint, manual_scope,
+    plan_checkpoint_batches, plan_page_cluster_batches, review_bid_checkpoints, review_checkpoint_batch,
+    review_single_checkpoint, should_use_full_bid_prefix,
 )
 from bid_precheck.storage import ObjectStorage
 from bid_precheck.tender_worker import TenderExecution
@@ -73,7 +77,7 @@ ROW = dict(source_table_type="bid_summary", row_type="grand_total", bid_doc_id=s
 @pytest.fixture
 def settings(monkeypatch):
     for name in Settings.model_fields:
-        if name.startswith(("llm_", "embedding_", "vlm_")):
+        if name.startswith(("llm_", "embedding_", "vlm_", "stage3_")):
             monkeypatch.delenv(name.upper(), raising=False)
     return Settings(_env_file=None, app_web_password="x", s3_access_key="x", s3_secret_key="x",
                     llm_api_key="test-llm", llm_input_price_cny_per_1m=D(1000),
@@ -81,6 +85,7 @@ def settings(monkeypatch):
 
 
 def test_配置与契约(settings):
+    assert settings.stage3_vlm_reasoning_effort is None
     assert settings.effective_vlm_config() == (settings.llm_base_url, "test-llm", settings.llm_model)
     settings.vlm_api_key = "test-vision"
     settings.vlm_model = "image"
@@ -152,6 +157,26 @@ def test_仅通过时允许空理由(reason):
             CheckpointReviewOutput(status=status, diff_reason=reason, evidence_refs=None)
     with pytest.raises(ValidationError):
         CheckpointReviewOutput(status="pass")
+
+
+@pytest.mark.parametrize("level", ["", "none", "null", "pass", "  ", " nOnE ", "NULL ", " Pass "])
+def test_单审和批审仅通过时归一化空等级(level):
+    row = dict(level=level, status="pass", diff_reason="符合")
+    assert CheckpointReviewOutput.model_validate_json(json.dumps(row)).level is None
+    assert CheckpointBatchReviewOutput.model_validate_json(_batch_json(dict(row, cid="C01"))).results[0].level is None
+    for status in ("gap", "need_human"):
+        invalid = dict(row, status=status)
+        with pytest.raises(ValidationError, match="literal_error"):
+            CheckpointReviewOutput.model_validate_json(json.dumps(invalid))
+        with pytest.raises(ValidationError, match="literal_error"):
+            CheckpointBatchReviewOutput.model_validate_json(_batch_json(dict(invalid, cid="C01")))
+
+
+def test_通过时仍拒绝未知等级():
+    with pytest.raises(ValidationError, match="literal_error"):
+        CheckpointReviewOutput(status="pass", level="green", diff_reason="符合")
+    for prompt in (STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT):
+        assert "status 为 pass 时 level 必须填 null" in prompt
 
 
 def _review_with_page(raw):
@@ -396,6 +421,21 @@ def test_VLM局部遮挡保留原文及费用(tmp_path, settings, text):
     assert isinstance(result, ParsedPageResult)
     assert result.parse_route == "vlm" and result.extracted_text == text
     assert result.cost_cny == D(".004")
+
+
+@pytest.mark.parametrize("marks,valid_chars,readable", [
+    (1, 150, True), (2, 119, False), (2, 120, True), (3, 150, False), (6, 150, False),
+])
+def test_VLM自报可读仍按模糊标记和有效字数判定(tmp_path, settings, marks, valid_chars, readable):
+    text = "字" * valid_chars + "， \n[模糊无法辨认]" * marks
+    if readable:
+        result = _readable_scan(tmp_path, settings, text)
+        assert result.extracted_text == text and result.cost_cny == D(".004")
+    else:
+        with pytest.raises(PageFastFail) as exc:
+            _readable_scan(tmp_path, settings, text)
+        assert exc.value.reason == GENERIC and exc.value.parse_route == "vlm"
+        assert exc.value.cost_cny == D(".004")
 
 
 @pytest.mark.parametrize("answer", ['{"readable":false,"unreadable_reason":"私密"}', "bad", 401, 429])
@@ -840,6 +880,7 @@ def test_集成_混合文件检查与复跑补片(client, data, dev_settings, wo
     assert client.post(f"/api/batches/{batch}/seal").status_code == 200
     settings = dev_settings.model_copy(update=dict(llm_input_price_cny_per_1m=D(1000),
                                                    llm_output_price_cny_per_1m=D(0),
+                                                   stage3_full_bid_max_pages=1,
                                                    stage3_llm_segment_scan_enabled=True,
                                                    stage3_red_pass_recheck_enabled=True))
     calls = []
@@ -914,8 +955,14 @@ def test_尾差容忍不改变限价():
 
 
 def test_处理器事务边界与原生坐标(settings, tmp_path):
+    settings.stage3_batch_review_enabled = False
+    settings.stage3_full_bid_prefix_enabled = False
     active = False
     external_calls = []
+    settings.stage3_segment_scan_reasoning_effort = "low"
+    settings.stage3_vlm_reasoning_effort = "none"
+    settings.stage3_quote_reasoning_effort = "minimal"
+    settings.stage3_low_risk_reasoning_effort = "none"
     page = dict(PAGE, parse_route="native", bbox_index_json=[
         dict(start=0, end=len(TEXT), bbox=[0, 0, 1, 1])
     ])
@@ -946,6 +993,10 @@ def test_处理器事务边界与原生坐标(settings, tmp_path):
 
     def respond(req):
         external_calls.append((req.purpose, active))
+        assert req.reasoning_effort == {
+            "stage3_segment_scan": "low", "stage3_vlm_page": "none",
+            "stage3_quote_extract": "minimal", "stage3_checkpoint": None,
+        }[req.purpose]
         if req.purpose == "stage3_segment_scan":
             return '{"matches":[]}'
         if req.purpose == "stage3_vlm_page":
@@ -1477,8 +1528,10 @@ def test_红线反方复核只接受已核实引文或缺失类(settings, counte
     model = FakeModelClient(settings, respond, prompt_tokens=3)
     result = review_single_checkpoint(checkpoint, [PAGE], tenant_id="t", model_client=model, red_pass_recheck=True)
     assert [r.purpose for r in requests] == ["stage3_checkpoint"] + ["stage3_checkpoint_recheck"] * 2
-    assert requests[1].system_prompt == STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT
-    prompt, = {r.user_prompt for r in requests}
+    assert all(r.system_prompt == STAGE3_CHECKPOINT_SYSTEM_PROMPT for r in requests)
+    prompt = requests[0].user_prompt
+    assert STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT in STAGE3_RED_PASS_RECHECK_TAIL_PROMPT
+    assert all(r.user_prompt == prompt + "\n" + STAGE3_RED_PASS_RECHECK_TAIL_PROMPT for r in requests[1:])
     assert 'condition="供应商为代理商"' in prompt and 'proof_required="evidence_doc"' in prompt
     assert ">随标附营业执照</checkpoint>" in prompt
     assert result.cost_cny == D(".009")
@@ -1545,12 +1598,14 @@ def test_全书概览初审复核共享且只发送检索正文(settings):
                              all_pages=[scan, native, PAGE, scan], unreadable_pages=[11, 3, 11],
                              model_client=FakeModelClient(settings, respond))
     assert [req.purpose for req in requests] == ["stage3_checkpoint", "stage3_checkpoint_recheck"]
-    prompt, = {req.user_prompt for req in requests}
-    overview = ('<bid_overview total_pages="5" sent_pages="3" sent_page_nos="2,10" '
+    prompt = requests[0].user_prompt
+    assert requests[1].user_prompt.startswith(prompt + "\n")
+    overview = ('<bid_overview total_pages="5" '
                 'readable_scan_pages="2,12" unreadable_pages="3,11" '
                 'readable_scan_titles="2:营业执照有效期至二〇二八年，开标一览表;12:资质附件"/>')
     assert prompt.count("<bid_overview ") == 1
-    assert f"</checkpoint>\n{overview}\n<untrusted_bid_page " in prompt
+    assert prompt.startswith(f"{overview}\n<untrusted_bid_page ")
+    assert '<sent_scope sent_pages="3" sent_page_nos="2,10"/>\n<checkpoint ' in prompt
     assert "未送入的扫描正文" not in prompt
     assert 'page="12"' not in prompt
 
@@ -1566,17 +1621,28 @@ def test_总开关紧邻概览且初审反方完全一致(settings, switches):
         return json.dumps(dict(status="pass", diff_reason="已响应",
                                evidence_refs=[dict(doc_id=str(DOC), page=2, quote=TEXT)]))
 
-    result = review_single_checkpoint(CP, [PAGE], tenant_id="t", red_pass_recheck=True,
+    pages = [dict(PAGE, document_id="ffffffff-ffff-ffff-ffff-ffffffffffff", page_no=1),
+             dict(PAGE, page_no=10), PAGE]
+    result = review_single_checkpoint(CP, pages, tenant_id="t", red_pass_recheck=True,
+                                      cache_key="review.1", reasoning_effort="medium",
                                       model_client=FakeModelClient(settings, respond), tender_switches=switches)
     assert not result.findings
     assert [r.purpose for r in requests] == ["stage3_checkpoint", "stage3_checkpoint_recheck"]
-    prompt, = {r.user_prompt for r in requests}
+    first, second = requests
+    assert first.system_prompt.encode() == second.system_prompt.encode() == STAGE3_CHECKPOINT_SYSTEM_PROMPT.encode()
+    prompt = first.user_prompt
+    assert second.user_prompt.encode() == (prompt + "\n" + STAGE3_RED_PASS_RECHECK_TAIL_PROMPT).encode()
+    assert all(r.cache_key == "review.1" and r.reasoning_effort == "medium" for r in requests)
     nodes = ElementTree.fromstring(f"<request>{prompt}</request>")
-    tags = ["checkpoint", "bid_overview"] + (["tender_switches"] if switches else []) + ["untrusted_bid_page"]
+    tags = (["tender_switches"] if switches else []) + ["bid_overview"] + ["untrusted_bid_page"] * 3
+    tags += ["sent_scope", "checkpoint"]
     assert [n.tag for n in nodes] == tags
+    assert [p.get("page") for p in nodes.findall("untrusted_bid_page")] == ["2", "10", "1"]
+    assert "sent_pages" not in nodes.find("bid_overview").attrib
+    assert nodes.find("sent_scope").attrib == {"sent_pages": "3", "sent_page_nos": "1,2,10"}
     if switches:
-        assert nodes[2].get("allow_import") == "yes"
-        assert nodes[2].get("evidence_summary") == switches["evidence_summary"]
+        assert nodes[0].get("allow_import") == "yes"
+        assert nodes[0].get("evidence_summary") == switches["evidence_summary"]
         assert '"/>\n<untrusted_bid_page ' in prompt
     for req in requests:
         assert all(term in req.system_prompt for term in (
@@ -1588,6 +1654,7 @@ def test_总开关紧邻概览且初审反方完全一致(settings, switches):
 @pytest.mark.parametrize("outline", [None, {"version": 1, "chapters": []},
                                      {"tender_switches": {"credit_check_by": "purchaser_or_agency"}}])
 def test_Worker按项目透传总开关并兼容旧大纲(settings, outline, monkeypatch):
+    settings.stage3_batch_review_enabled = False
     from bid_precheck import stage3_reviewer
 
     settings.stage3_llm_segment_scan_enabled = False
@@ -1612,6 +1679,75 @@ def test_Worker按项目透传总开关并兼容旧大纲(settings, outline, mon
     assert reviewer.call_args.kwargs["emit_manual"] is False
     assert reviewer.call_args.kwargs["tender_switches"] == (outline or {}).get("tender_switches")
     assert reviewer.call_args.kwargs["bid_deadline"] == "2027-01-01"
+
+
+@pytest.mark.parametrize("mode", ["ok", "error", "short", "cancel"])
+def test_Worker整轮批算向量和项目元数据(settings, monkeypatch, caplog, mode):
+    settings.stage3_batch_review_enabled = False
+    settings.stage3_full_bid_prefix_enabled = False
+    from concurrent.futures import CancelledError
+    from bid_precheck import retrieval
+
+    settings.stage3_llm_segment_scan_enabled = False
+    settings.stage3_low_risk_reasoning_effort = "none"
+    stop = Event()
+    ctx = Mock(cost_cny=D(0), should_stop=stop.is_set)
+    rows = [dict(CP, id=uuid4(), summary=f"营业执照有效期{i}", severity="commercial",
+                 structured_spec_json={"scope": "in_bid"}) for i in range(12)]
+    rows[1]["severity"] = "format"
+    rows[2]["structured_spec_json"]["proof_required"] = "evidence_doc"
+    rows[-1]["severity"] = "red"
+    extra = [dict(rows[0], id=uuid4()), dict(CP, structured_spec_json={"scope": "manual_seal"})]
+    db, conn = Mock(), Mock()
+    db.tenant_tx.side_effect = lambda tenant: nullcontext(conn)
+    loads, calls, batches = [], [], []
+
+    def execute(sql, args):
+        if "FROM app.projects" in sql:
+            loads.append(args)
+            outline = {"tender_switches": {"allow_import": "yes"}}
+            return Mock(fetchall=lambda: [dict(bid_deadline="2027-01-01", outline_json=outline)])
+        if "FROM app.checkpoints" in sql:
+            return Mock(fetchall=lambda: rows + extra)
+        assert "app.document_pages" in sql
+        return Mock(fetchall=lambda: [PAGE])
+
+    def embed(texts, *, tenant_id):
+        batches.append(texts)
+        if mode == "cancel":
+            stop.set()
+        if len(batches) == 2:
+            if mode == "error":
+                raise ModelTransientError("不打印向量请求原文")
+            if mode == "short":
+                return [[1.0]]
+        return [[float(text.removeprefix("营业执照有效期"))] for text in texts]
+
+    conn.execute.side_effect = execute
+    lookup = Mock(return_value=[])
+    monkeypatch.setattr(retrieval, "retrieve_vector_pages", lookup)
+    model = FakeModelClient(settings, lambda r: calls.append(r) or '{"status":"need_human","diff_reason":"请核实"}')
+    handlers = make_stage3_handlers(db, None, None, settings, model_client=model,
+                                    embedding_client=SimpleNamespace(model_name="test", embed=embed))
+    if mode == "cancel":
+        ctx.checkpoint = rows[0]
+        with pytest.raises(CancelledError):
+            handlers.check_checkpoint(ctx)
+        assert len(batches) == 1 and not calls and not lookup.called
+        return
+    for row in [rows[0], rows[1], rows[2], rows[-1], extra[0]]:
+        ctx.checkpoint = row
+        handlers.check_checkpoint(ctx)
+    assert loads == [(ctx.tenant_id, ctx.project_id)]
+    assert batches == [[r["summary"] for r in rows[:10]], [r["summary"] for r in rows[10:]]]
+    assert [r.reasoning_effort for r in calls] == ["none", "none", None, None, "none"]
+    assert all('bid_deadline="2027-01-01"' in r.user_prompt and 'allow_import="yes"' in r.user_prompt
+               for r in calls)
+    if mode == "ok":
+        assert [c.kwargs["query_embedding"] for c in lookup.call_args_list] == [[0], [1], [2], [11], [0]]
+    else:
+        assert not lookup.called
+        assert caplog.text.count("向量检索不可用") == 1 and "不打印向量请求原文" not in caplog.text
 
 
 @pytest.mark.parametrize("condition,switches,reason,verified", [
@@ -1649,7 +1785,8 @@ def test_全书概览缺省使用本轮页数(settings):
     review_single_checkpoint(CP, [dict(PAGE, parse_route="native")], tenant_id="t",
                              model_client=FakeModelClient(settings, respond))
     request, = requests
-    assert ('<bid_overview total_pages="1" sent_pages="1" sent_page_nos="2" '
+    assert '<sent_scope sent_pages="1" sent_page_nos="2"/>' in request.user_prompt
+    assert ('<bid_overview total_pages="1" '
             'readable_scan_pages="none" unreadable_pages="none" readable_scan_titles="none"/>') in request.user_prompt
 
 
@@ -1685,6 +1822,7 @@ def test_全书概览两页相同首行仍保留扫描标题():
 
 
 def test_Worker缓存全书概览并隔离不可读正文(settings):
+    settings.stage3_batch_review_enabled = False
     settings.stage3_llm_segment_scan_enabled = False
     ctx = Mock(checkpoint=CP, cost_cny=D(0), should_stop=lambda: False)
     db, conn = Mock(), Mock()
@@ -1712,10 +1850,11 @@ def test_Worker缓存全书概览并隔离不可读正文(settings):
     ctx.checkpoint = dict(CP, id=uuid4())
     handlers.check_checkpoint(ctx)
     assert len(loads) == 1 and len(prompts) == 2
-    overview = ('<bid_overview total_pages="3" sent_pages="1" sent_page_nos="2" '
+    overview = ('<bid_overview total_pages="3" '
                 'readable_scan_pages="2" unreadable_pages="3,8" '
                 'readable_scan_titles="2:营业执照有效期至二〇二八年，开标一览表"/>')
     assert all(overview in prompt and "模糊残文" not in prompt for prompt in prompts)
+    assert all('<sent_scope sent_pages="1" sent_page_nos="2"/>' in prompt for prompt in prompts)
 
 
 @pytest.mark.parametrize("number,words,exceed", [
@@ -1880,6 +2019,8 @@ def test_跨页核查复核顺序和兼容回退(settings, kwargs, level):
 
 
 def test_Worker跨页兜底不扩展模型检索页(settings):
+    settings.stage3_batch_review_enabled = False
+    settings.stage3_full_bid_prefix_enabled = False
     approved = "我方承诺合同签订后60天内交货"
     conflict = "总计划工期为75个日历天"
     pages = [dict(PAGE, extracted_text=approved),
@@ -2263,3 +2404,555 @@ def test_证照过期报价任务读取同轮已报问题并保留全书证据(s
     assert result.items == [] and result.cost_cny == ctx.cost_cny == 0
     assert f.base_fingerprint == compute_base_fingerprint("global", f.evidence_refs_json, "compliance_gap", "yellow")
     assert conn.execute.call_args.args[1] == (ctx.tenant_id, ctx.run_id)
+
+
+def _batch_cps(n=3):
+    return [dict(CP, id=uuid4(), code=f"K{i}", category="资格与符合性", summary=f"要点{i}") for i in range(n)]
+
+
+def _batch_row(i, status="pass", **kwargs):
+    row = dict(cid=f"C{i:02}", status=status, diff_reason=f"依据{i}",
+               evidence_refs=[dict(doc_id=str(DOC), page=2, quote=TEXT)])
+    return row | kwargs
+
+
+def _batch_json(*rows):
+    return json.dumps(dict(results=rows))
+
+
+def test_整书门槛及缓存隔离(settings):
+    assert settings.stage3_full_bid_prefix_enabled and settings.stage3_batch_review_enabled
+    assert (settings.stage3_full_bid_max_pages, settings.stage3_full_bid_max_chars) == (50, 38000)
+    assert (settings.stage3_red_batch_size, settings.stage3_yellow_batch_size,
+            settings.stage3_low_risk_batch_size, settings.stage3_long_cluster_max_pages) == (5, 10, 16, 14)
+    empty = [dict(PAGE, extracted_text=text) for text in ("", " \n ", None)] + [dict(PAGE, parse_status="fast_fail")]
+    assert not should_use_full_bid_prefix([]) and not should_use_full_bid_prefix(empty)
+    pages = [dict(PAGE, page_no=i+1, extracted_text="文"*760) for i in range(50)]
+    assert should_use_full_bid_prefix(pages + empty)
+    assert not should_use_full_bid_prefix(pages, max_pages=49)
+    assert not should_use_full_bid_prefix(pages, max_chars=37999)
+    switches = dict(allow_import="no", allow_consortium="yes")
+    key = build_static_bid_cache_key("a", pages, switches)
+    assert len(key) == 32 and key.isascii() and int(key, 16)
+    assert key == build_static_bid_cache_key("a", pages[::-1], dict(reversed(list(switches.items()))))
+    assert key != build_static_bid_cache_key("b", pages, switches)
+    assert key != build_static_bid_cache_key("a", pages, {})
+    assert key != build_static_bid_cache_key("a", pages[:-1]+[dict(PAGE, page_content_sha256="x")], switches)
+
+
+def test_分层批次稳定且人工项不入批():
+    cps = _batch_cps(10)
+    for i, severity in enumerate(["red", "red", "red", "yellow", "commercial", "format", "format", "commercial"]):
+        cps[i]["severity"] = severity
+    cps[2]["category"] = "商务与合同"
+    cps[4]["structured_spec_json"] = {"proof_required": "statement"}
+    cps[5]["structured_spec_json"] = {"proof_required": "evidence_doc"}
+    cps[8]["structured_spec_json"] = {"scope": "non_bid_rule"}
+    cps[9]["summary"] = "【平台另交】"
+    batches = plan_checkpoint_batches(cps[::-1], red_batch_size=1, yellow_batch_size=2)
+    assert batches == plan_checkpoint_batches(cps, red_batch_size=1, yellow_batch_size=2)
+    assert [b.tier for b in batches] == ["red"]*3 + ["yellow"]*2 + ["low_risk"]
+    assert len({b.batch_id for b in batches}) == 6
+    assert {cp["id"] for b in batches for cp in b.checkpoints} == {cp["id"] for cp in cps[:8]}
+    for batch in batches:
+        assert {(checkpoint_tier(cp), cp["category"]) for cp in batch.checkpoints} == {(batch.tier, batch.category)}
+        assert list(batch.checkpoints) == sorted(batch.checkpoints, key=lambda c: c["code"])
+
+
+def test_整书同档跨类别连续切批且长书仍按类别聚簇():
+    cps = []
+    for severity, count in [("red", 18), ("yellow", 14), ("commercial", 20)]:
+        for i, cp in enumerate(_batch_cps(count)):
+            cp.update(severity=severity, category=f"分类{i % 7}", code=f"K{i % 3}")
+            cps.append(cp)
+    batches = plan_checkpoint_batches(cps[::-1])
+    assert batches == plan_checkpoint_batches(cps)
+    assert [(b.tier, len(b.checkpoints)) for b in batches] == [
+        ("red", 5), ("red", 5), ("red", 4), ("red", 4),
+        ("yellow", 10), ("yellow", 4), ("low_risk", 16), ("low_risk", 4),
+    ]
+    for tier in ("red", "yellow", "low_risk"):
+        expected = [cp for cp in cps if checkpoint_tier(cp) == tier]
+        assert [cp for b in batches if b.tier == tier for cp in b.checkpoints] == sorted(
+            expected, key=lambda cp: (cp["category"], cp["code"], str(cp["id"])),
+        )
+    assert all(b.category == "" for b in batches)
+    clusters = plan_page_cluster_batches(cps, {str(cp["id"]): [PAGE] for cp in cps})
+    assert len(clusters) == 21
+    for batch in clusters:
+        assert {(checkpoint_tier(cp), cp["category"]) for cp in batch.checkpoints} == {(batch.tier, batch.category)}
+
+
+def test_长书页簇优先同页且不截断单条超限():
+    cps = _batch_cps(6)
+    numbers = [[3, 2, 1], [5, 6], [3, 1, 4, 3], [9, 8, 7, 6, 5], [], [5, 6, 7]]
+    selected = {str(cp["id"]): [dict(PAGE, page_no=n) for n in ns] for cp, ns in zip(cps, numbers)}
+    batches = plan_page_cluster_batches(cps[::-1], selected, max_cluster_pages=4)
+    assert [[cp["code"] for cp in b.checkpoints] for b in batches] == [["K0", "K2"], ["K1", "K5"], ["K3"], ["K4"]]
+    assert [[p["page_no"] for p in b.pages] for b in batches] == [[1, 2, 3, 4], [5, 6, 7], [5, 6, 7, 8, 9], []]
+    cps = _batch_cps(8)
+    selected = {str(cp["id"]): [PAGE] for cp in cps}
+    assert [len(b.checkpoints) for b in plan_page_cluster_batches(cps, selected)] == [5, 3]
+    assert [len(b.checkpoints) for b in plan_page_cluster_batches(cps, selected, red_batch_size=20)] == [6, 2]
+
+
+def test_批审前缀与反方相同且只复核合格项(settings):
+    cps, requests = _batch_cps(5), []
+    cps[1]["severity"] = "yellow"
+    cps[2].update(severity="yellow", structured_spec_json={"proof_required": "evidence_doc"})
+    initial = _batch_json(_batch_row(1, diff_reason=None), _batch_row(2), _batch_row(3),
+                          _batch_row(4, diff_reason="前提不适用"), _batch_row(5, evidence_refs=[]))
+    counter = _batch_json(_batch_row(3, "gap"), _batch_row(1, diff_reason=""))
+    model = FakeModelClient(settings, lambda r: requests.append(r) or next(answers), prompt_tokens=4)
+    answers = iter([initial, counter])
+    result = review_checkpoint_batch(cps, [PAGE, dict(PAGE, page_no=1)], tenant_id="t", model_client=model,
+                                     red_pass_recheck=True, tender_switches={"allow_import": "no"}, cache_key="bid")
+    first, second = requests
+    assert all(r.system_prompt == STAGE3_CHECKPOINT_SYSTEM_PROMPT and r.cache_key == "bid"
+               and r.reasoning_effort is None and r.response_model is CheckpointBatchReviewOutput for r in requests)
+    assert first.user_prompt.split(STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT)[0].encode() == (
+        second.user_prompt.split(STAGE3_BATCH_RECHECK_TAIL_PROMPT)[0].encode())
+    for req, tail in zip(requests, [STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT]):
+        positions = [req.user_prompt.index(tag) for tag in (
+            "<tender_switches", "<bid_overview", 'page="1"', 'page="2"', "<sent_scope", tail, '<checkpoint cid="C01"',
+        )]
+        assert positions == sorted(positions)
+        assert "sent_page" not in req.user_prompt[:positions[2]]
+    assert '<checkpoint cid="C03"' in second.user_prompt and second.user_prompt.count("<checkpoint cid=") == 2
+    assert result.recheck_batch_calls == 1 and result.recheck_fallback_count == 0
+    assert result.cost_cny == D(".008")
+    assert [[f.level for f in result.results[str(cp["id"])].findings] for cp in cps] == [
+        [], [], ["yellow"], [], ["need_human"],
+    ]
+
+
+@pytest.mark.parametrize("mode", ["missing", "duplicate", "unknown", "invalid"])
+def test_批审异常编号和格式错误逐条回退(settings, mode):
+    cps, requests, costs = _batch_cps(), [], []
+    rows = [_batch_row(3), _batch_row(1)]
+    if mode == "duplicate":
+        rows.extend([_batch_row(2), _batch_row(2)])
+    if mode == "unknown":
+        rows.append(_batch_row(42))
+
+    def respond(req):
+        requests.append(req)
+        if req.response_model is CheckpointBatchReviewOutput:
+            return "broken" if mode == "invalid" else _batch_json(*rows)
+        return '{"status":"gap","diff_reason":"补审查出缺证"}'
+
+    result = review_checkpoint_batch(
+        cps, [PAGE], tenant_id="t", model_client=FakeModelClient(settings, respond, prompt_tokens=7),
+        cache_key="bid", reasoning_effort="high", on_cost=costs.append,
+    )
+    fallback = 3 if mode == "invalid" else 1
+    assert len(requests) == (5 if mode == "invalid" else 2)
+    assert result.fallback_single_count == fallback and len(result.results) == 3
+    assert result.cost_cny == sum(costs) == len(requests)*D(".007")
+    assert all(r.cache_key == "bid" and r.reasoning_effort == "high" for r in requests)
+    assert sum(len(r.findings) for r in result.results.values()) == fallback
+    assert result.results[str(cps[1]["id"])].findings[0].level == "red"
+    assert any(">要点1</checkpoint>" in r.user_prompt for r in requests if r.purpose == "stage3_checkpoint")
+
+
+def test_批审仅对引文全部未核实的gap回退单审并保留费用(settings):
+    cps, requests, costs = _batch_cps(), [], []
+    invalid = dict(doc_id=str(DOC), page=2, quote="此处引用的文字在原文中不存在")
+    valid = dict(doc_id=str(DOC), page=2, quote=TEXT)
+    initial = _batch_json(
+        _batch_row(1, "gap", evidence_refs=[]),
+        _batch_row(2, "gap", evidence_refs=[invalid]),
+        _batch_row(3, "gap", evidence_refs=[invalid, valid]),
+    )
+
+    def respond(req):
+        requests.append(req)
+        if req.purpose == "stage3_checkpoint_batch":
+            return initial
+        return json.dumps(dict(status="gap", diff_reason="单审确认缺少专节", evidence_refs=[valid]))
+
+    result = review_checkpoint_batch(
+        cps, [PAGE], tenant_id="t", on_cost=costs.append,
+        model_client=FakeModelClient(settings, respond, prompt_tokens=7),
+    )
+    assert [r.purpose for r in requests] == ["stage3_checkpoint_batch", "stage3_checkpoint"]
+    assert ">要点1</checkpoint>" in requests[1].user_prompt
+    assert result.fallback_single_count == 1 and len(result.results) == 3
+    assert costs == [D(".007"), D(".007")] and result.cost_cny == sum(costs)
+    assert [[f.level for f in result.results[str(cp["id"])].findings] for cp in cps] == [["red"]] * 3
+    finding, = result.results[str(cps[1]["id"])].findings
+    assert finding.diff_reason == "单审确认缺少专节"
+    assert finding.evidence_refs_json[0]["bid_page"] == 2
+
+
+@pytest.mark.parametrize("n,missing", [(5, ()), (4, ()), (5, (2, 4))])
+def test_反方每批最多三条且余项和缺号单审复用前缀(settings, n, missing):
+    cps, requests = _batch_cps(n), []
+    groups = [(1, 2, 3), (4, 5)] if n == 5 else [(1, 2, 3)]
+    batches = iter(groups)
+
+    def respond(req):
+        requests.append(req)
+        if req.purpose == "stage3_checkpoint_batch":
+            return _batch_json(*(_batch_row(i) for i in range(1, n + 1)))
+        if req.purpose == "stage3_checkpoint_batch_recheck":
+            return _batch_json(*(_batch_row(i, "gap") for i in next(batches) if i not in missing))
+        return '{"status":"gap","diff_reason":"单条复核确认缺失"}'
+
+    result = review_checkpoint_batch(
+        cps, [PAGE, dict(PAGE, page_no=1)], tenant_id="t", red_pass_recheck=True, cache_key="bid",
+        model_client=FakeModelClient(settings, respond, prompt_tokens=3),
+    )
+    initial, *rechecks = requests
+    prefix = initial.user_prompt.split(STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT)[0].encode()
+    assert b"<sent_scope" in prefix and prefix.count(b"<untrusted_bid_page") == 2
+    assert all(r.system_prompt.encode() == initial.system_prompt.encode() and r.cache_key == "bid"
+               and r.user_prompt.encode().startswith(prefix) for r in rechecks)
+    batch_requests = [r for r in rechecks if r.purpose == "stage3_checkpoint_batch_recheck"]
+    singles = [r for r in rechecks if r.purpose == "stage3_checkpoint_recheck"]
+    assert result.recheck_batch_calls == len(batch_requests) == len(groups)
+    assert result.recheck_fallback_count == len(missing)
+    assert len(singles) == len(missing) + (n == 4)
+    for req, group in zip(batch_requests, groups):
+        assert req.user_prompt.split(STAGE3_BATCH_RECHECK_TAIL_PROMPT)[0].encode() == prefix
+        assert req.user_prompt.count("<checkpoint cid=") == len(group)
+        assert all(f'<checkpoint cid="C{i:02}"' in req.user_prompt for i in group)
+    assert result.fallback_single_count == 0 and result.cost_cny == len(requests) * D(".003")
+    assert all(result.results[str(cp["id"])].findings[0].level == "red" for cp in cps)
+
+
+@pytest.mark.parametrize("mode", ["missing", "duplicate", "broken", "one"])
+def test_批量反方缺号只补反方且计费(settings, mode):
+    cps, requests = _batch_cps(2), []
+    initial = _batch_json(_batch_row(1, "gap" if mode == "one" else "pass"), _batch_row(2))
+
+    def respond(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return initial
+        if req.response_model is CheckpointBatchReviewOutput:
+            if mode == "broken":
+                return "bad"
+            return _batch_json(_batch_row(1), *([_batch_row(2)]*2 if mode == "duplicate" else []))
+        return '{"status":"gap","diff_reason":"缺失必交材料"}'
+
+    result = review_checkpoint_batch(cps, [PAGE], tenant_id="t", red_pass_recheck=True,
+                                     model_client=FakeModelClient(settings, respond, prompt_tokens=3))
+    assert result.recheck_batch_calls == {"one": 0, "broken": 2}.get(mode, 1)
+    assert result.recheck_fallback_count == {"one": 0, "broken": 2}.get(mode, 1)
+    assert result.fallback_single_count == 0 and result.cost_cny == len(requests)*D(".003")
+    assert requests[-1].purpose == "stage3_checkpoint_recheck" and ">要点1</checkpoint>" in requests[-1].user_prompt
+    assert all(r.user_prompt.partition("<sent_scope")[0] == requests[0].user_prompt.partition("<sent_scope")[0]
+               and r.system_prompt == requests[0].system_prompt for r in requests)
+    assert result.results[str(cps[1]["id"])].findings[0].level == "red"
+
+
+def test_批审单审证据目录豁免和跨页冲突逐字段一致(settings):
+    cps = _batch_cps(5)
+    cps[0]["structured_spec_json"] = dict(requirement=DELIVERY)
+    cps[3]["severity"] = "format"
+    cps[4]["structured_spec_json"] = dict(condition="若本项目允许进口产品")
+    toc = "目 录\n第二部分 商务\n一、交货期"
+    pages = [PAGE, dict(PAGE, page_no=3, extracted_text=toc)]
+    rows = [_batch_row(1), _batch_row(2, evidence_refs=[]),
+            _batch_row(3, evidence_refs=[dict(doc_id=str(DOC), page=3, quote=toc)]),
+            _batch_row(4, evidence_refs=[], diff_reason="前提不适用"),
+            _batch_row(5, evidence_refs=[], diff_reason="前提不适用")]
+    opts = dict(tenant_id="t", all_pages=pages+[dict(PAGE, page_no=7, extracted_text="交货期75天")],
+                tender_switches={"allow_import": "no"})
+    result = review_checkpoint_batch(cps, pages, model_client=FakeModelClient(settings, _batch_json(*rows)), **opts)
+    for cp, row in zip(cps, rows):
+        single = json.dumps({k: v for k, v in row.items() if k != "cid"})
+        assert result.results[str(cp["id"])] == review_single_checkpoint(
+            cp, pages, model_client=FakeModelClient(settings, single), **opts,
+        )
+    findings = [result.results[str(cp["id"])].findings for cp in cps]
+    assert findings[0][0].level == "red" and findings[0][0].evidence_refs_json[0]["bid_page"] == 7
+    assert findings[1][0].level == "need_human" and "目录" in findings[2][0].diff_reason
+    assert findings[3:] == [[], []]
+    empty = review_checkpoint_batch(cps, [], model_client=None, tenant_id="t")
+    assert len(empty.results) == 5 and not empty.cost_cny
+    assert all(r.findings[0].level == "need_human" for r in empty.results.values())
+
+
+def test_整书审查分档预热再并发并透传档位(settings, monkeypatch):
+    from bid_precheck import stage3_reviewer
+    cps = _batch_cps(6)
+    cps[1]["severity"] = "yellow"
+    for cp in cps[3:]:
+        cp["severity"] = "commercial"
+    cps.append(dict(CP, summary="【平台另交】"))
+    calls, costs = [], []
+    barrier = Barrier(2)
+    lock = Lock()
+
+    def respond(req):
+        with lock:
+            calls.append(req)
+            number = len(calls)
+        if number > 2:
+            barrier.wait(timeout=4)
+        return '{"status":"gap","diff_reason":"不满足要求"}'
+
+    class Pool(ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            # 计费回调发生在请求返回后。两档预热都必须在提交并发任务之前完成。
+            assert len(costs) >= 2
+            return super().submit(*args, **kwargs)
+
+    monkeypatch.setattr(stage3_reviewer, "ThreadPoolExecutor", Pool)
+    result, cost, stats = review_bid_checkpoints(
+        cps[::-1], [PAGE, dict(PAGE, parse_status="fast_fail", page_no=4, extracted_text="不可读残文")],
+        pages_by_cp_id={}, full_bid_prefix=True, red_batch_size=1, yellow_batch_size=1, low_risk_batch_size=1,
+        low_risk_reasoning_effort="none", max_workers=2, tenant_id="t", on_cost=costs.append,
+        model_client=FakeModelClient(settings, respond, prompt_tokens=3),
+    )
+    assert stats["batch_count"] == 6 and stats["full_bid_prefix"] and len(result) == 7
+    assert not result[str(cps[-1]["id"])].findings
+    assert cost == sum(costs) == D(".018")
+    assert ">要点0</checkpoint>" in calls[0].user_prompt and ">要点3</checkpoint>" in calls[1].user_prompt
+    assert len({r.cache_key for r in calls}) == 1 and calls[0].cache_key
+    for req in calls:
+        assert TEXT in req.user_prompt and "不可读残文" not in req.user_prompt
+        assert req.reasoning_effort == ("none" if 'severity="commercial"' in req.user_prompt else None)
+
+
+@pytest.mark.parametrize("error", [ModelTransientError, ModelPermanentError])
+def test_编排临时错误只重试一次永久错误停止提交(settings, error):
+    cps, calls = _batch_cps(5), []
+
+    def respond(req):
+        calls.append(req)
+        if len(calls) > 1:
+            raise error("模拟异常")
+        return '{"status":"gap","diff_reason":"不满足要求"}'
+
+    with pytest.raises(error):
+        review_bid_checkpoints(cps, [PAGE], tenant_id="t", red_batch_size=1, max_workers=1,
+                               model_client=FakeModelClient(settings, respond))
+    assert len(calls) == (3 if error is ModelTransientError else 2)
+
+
+def _batch_worker_fixture(cps, settings, model, embedding=None):
+    ctx = JobContext(uuid4(), uuid4(), uuid4(), "check_checkpoint", cps[0]["id"], 1, 3, uuid4(), uuid4(),
+                     False, Event(), Event(), checkpoint=cps[0], project_id=uuid4())
+    db, conn = Mock(), Mock()
+    db.tenant_tx.side_effect = lambda tenant: nullcontext(conn)
+
+    def execute(sql, args):
+        if "FROM app.projects" in sql or "FROM app.review_runs" in sql:
+            rows = []
+        elif "FROM app.checkpoints" in sql:
+            rows = cps
+        else:
+            rows = [PAGE]
+        return Mock(fetchall=lambda: rows)
+    conn.execute.side_effect = execute
+    handlers = make_stage3_handlers(db, None, None, settings, model_client=model, embedding_client=embedding)
+    return ctx, handlers
+
+
+def test_Worker并发批次只收一次且隔离租户和轮次(settings):
+    cps, calls = _batch_cps(), []
+    barrier = Barrier(3)
+
+    def respond(req):
+        calls.append(req)
+        return _batch_json(*[_batch_row(i, "gap") for i in (3, 1, 2)])
+
+    ctx, handlers = _batch_worker_fixture(cps, settings, FakeModelClient(settings, respond, prompt_tokens=9))
+
+    def check(cp):
+        barrier.wait(timeout=5)
+        return handlers.check_checkpoint(replace(ctx, checkpoint=cp, target_id=cp["id"], job_id=uuid4()))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        reviews = list(pool.map(check, cps))
+    assert [r.findings[0].checkpoint_id for r in reviews] == [cp["id"] for cp in cps]
+    assert sorted(r.cost_cny for r in reviews) == [0, 0, D(".009")] and len(calls) == 1
+    for other in (replace(ctx, run_id=uuid4()), replace(ctx, tenant_id=uuid4())):
+        assert handlers.check_checkpoint(other).cost_cny == D(".009")
+    assert len(calls) == 3 and calls[0].cache_key != calls[-1].cache_key
+
+
+def test_Worker等待可取消失败会释放同批并允许重试(settings):
+    cps, started, resume, calls = _batch_cps(), Event(), Event(), []
+
+    def respond(req):
+        calls.append(req)
+        if len(calls) == 1:
+            started.set()
+            resume.wait(timeout=5)
+            raise ModelTransientError("暂时不可用")
+        return _batch_json(*[_batch_row(i, "gap") for i in (1, 2, 3)])
+
+    ctx, handlers = _batch_worker_fixture(cps, settings, FakeModelClient(settings, respond, prompt_tokens=4))
+    cancelled = replace(ctx, checkpoint=cps[1], cancel_event=Event())
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        owner = pool.submit(handlers.check_checkpoint, ctx)
+        assert started.wait(timeout=4)
+        waiting = pool.submit(handlers.check_checkpoint, cancelled)
+        retry = pool.submit(handlers.check_checkpoint, replace(ctx, checkpoint=cps[2]))
+        cancelled.cancel_event.set()
+        try:
+            with pytest.raises(CancelledError):
+                waiting.result(timeout=3)
+        finally:
+            resume.set()
+        with pytest.raises(ModelTransientError):
+            owner.result(timeout=3)
+        assert retry.result(timeout=3).cost_cny == D(".004")
+    assert handlers.check_checkpoint(ctx).cost_cny == 0 and len(calls) == 2
+
+
+def test_Worker批审取消保留已支付费用且不再补审(settings):
+    cps, calls = _batch_cps(), []
+
+    def respond(req):
+        calls.append(req)
+        ctx.cancel_event.set()
+        return "broken"
+
+    ctx, handlers = _batch_worker_fixture(cps, settings, FakeModelClient(settings, respond, prompt_tokens=4))
+    with pytest.raises(CancelledError):
+        handlers.check_checkpoint(ctx)
+    assert len(calls) == 1 and ctx.cost_cny == D(".004")
+
+
+def test_Worker长书预取去重向量且分段扫描同批只结算一次(settings, monkeypatch):
+    from bid_precheck import retrieval
+
+    settings.stage3_full_bid_prefix_enabled = False
+    cps, calls = _batch_cps(), []
+    cps[2]["summary"] = cps[0]["summary"]
+    lookup = Mock(return_value=[(str(DOC), 2)])
+    monkeypatch.setattr(retrieval, "retrieve_vector_pages", lookup)
+    embedding = Mock(model_name="test")
+    embedding.embed.return_value = [[1.0], [2.0]]
+
+    def respond(req):
+        calls.append(req)
+        if req.purpose == "stage3_segment_scan":
+            return '{"matches":[]}'
+        return _batch_json(*[_batch_row(i, "gap") for i in (1, 2, 3)])
+
+    ctx, handlers = _batch_worker_fixture(cps, settings, FakeModelClient(settings, respond, prompt_tokens=2), embedding)
+    reviews = [handlers.check_checkpoint(replace(ctx, checkpoint=cp)) for cp in cps]
+    assert [r.cost_cny for r in reviews] == [D(".004"), 0, 0]
+    assert [r.purpose for r in calls] == ["stage3_segment_scan", "stage3_checkpoint_batch"]
+    assert [r.reasoning_effort for r in calls] == ["none", None]
+    assert lookup.call_count == 2
+    embedding.embed.assert_called_once_with(["要点0", "要点1"], tenant_id=ctx.tenant_id)
+
+
+def test_集成_Worker整书三条合审零扫描零向量且费用只记一次(
+    client, data, dev_settings, worker_db, superuser,
+):
+    login(client, "a_biz")
+    ids = data["ids"]
+    pid = _new_project(client)["id"]
+    tender = _create_sealed_batch(client, pid, "tender_init", [1])
+    cp = _seed_checkpoint_set(superuser, ids["ta"], pid, tender["id"], ids["ua_biz"],
+                              checkpoints_spec=[(f"K{i}", "red", f"要点{i}") for i in (1, 2, 3)])
+    batch = client.post(f"/api/projects/{pid}/batches", json={"batch_type": "bid"}).json()["id"]
+    writer, out = PdfWriter(), io.BytesIO()
+    _make_text_page(writer, [(60, 600, "Technical response and delivery schedule", 12)])
+    writer.write(out)
+    upload = client.put(f"/api/batches/{batch}/documents", content=out.getvalue(),
+                        headers={"X-File-Name": "bid.pdf"})
+    assert upload.status_code == 201
+    assert client.post(f"/api/batches/{batch}/seal").status_code == 200
+    settings = dev_settings.model_copy(update=dict(llm_input_price_cny_per_1m=D(1000),
+                                                   llm_output_price_cny_per_1m=D(0),
+                                                   stage3_batch_review_enabled=True,
+                                                   stage3_full_bid_prefix_enabled=True,
+                                                   stage3_llm_segment_scan_enabled=True))
+    calls, embedding = [], Mock(model_name="test")
+
+    def respond(req):
+        calls.append(req)
+        return _batch_json(*[_batch_row(i, "gap", evidence_refs=[]) for i in (2, 3, 1)])
+
+    storage = ObjectStorage(settings)
+    with closing(PdfDiskCache(storage)) as cache:
+        handlers = make_stage3_handlers(
+            worker_db, storage, cache, settings, embedding_client=embedding,
+            model_client=FakeModelClient(settings, respond, prompt_tokens=11),
+        )
+        worker = ReviewWorker(worker_db, handlers=handlers)
+        for _ in range(2):
+            calls.clear()
+            run = client.post(f"/api/projects/{pid}/review-runs", json=dict(
+                bid_batch_id=batch, checkpoint_set_id=cp["id"], entry_mode="formal",
+            ))
+            assert run.status_code == 201
+            rid = run.json()["id"]
+            _drain(worker)
+            assert [r.purpose for r in calls] == ["stage3_checkpoint_batch"]
+            assert calls[0].cache_key and calls[0].reasoning_effort is None
+            embedding.embed.assert_not_called()
+            row = superuser.execute("SELECT status,cost_cny FROM app.review_runs WHERE id=%s", (rid,)).fetchone()
+            assert row == dict(status="completed", cost_cny=D(".011"))
+            rows = superuser.execute(
+                """SELECT checkpoint_id,level,diff_reason FROM app.review_findings
+                     WHERE run_id=%s AND checkpoint_id IS NOT NULL""", (rid,),
+            ).fetchall()
+            assert len(rows) == 3
+            assert {(str(r["checkpoint_id"]), r["level"], r["diff_reason"]) for r in rows} == {
+                (key, "red", f"依据{i}") for i, key in enumerate(cp["checkpoint_ids"], 1)
+            }
+
+
+@pytest.mark.parametrize("error", [ModelTransientError, ModelPermanentError])
+def test_旧单审保留初审而批次上抛服务错误(settings, error):
+    row = _batch_row(1)
+    del row["cid"]
+    model = Mock()
+    success = FakeModelClient(settings, json.dumps(row), prompt_tokens=5)
+    model.call.side_effect = [success.call(ModelRequest("t", "s", "u", CheckpointReviewOutput)), error()]
+    result = review_single_checkpoint(CP, [PAGE], tenant_id="t", model_client=model, red_pass_recheck=True)
+    assert result.cost_cny == D(".005") and not result.findings
+
+    attempts, costs = [], []
+
+    def call(req):
+        attempts.append(req.purpose)
+        if len(attempts) == 2:
+            raise error()
+        return success.call(req)
+
+    model.call.side_effect = call
+    if error is ModelPermanentError:
+        with pytest.raises(error):
+            review_bid_checkpoints([CP], [PAGE], tenant_id="t", model_client=model, on_cost=costs.append)
+        assert len(attempts) == 2 and sum(costs) == D(".005")
+    else:
+        result = review_bid_checkpoints([CP], [PAGE], tenant_id="t", model_client=model, on_cost=costs.append)
+        assert len(attempts) == 4 and sum(costs) == result.total_cost_cny == D(".015")
+
+
+def test_编排长书仅送入合并页且人工可选(settings):
+    cps = _batch_cps(2)
+    manual = dict(CP, summary="【平台另交】")
+    pages = [PAGE, dict(PAGE, page_no=1), dict(PAGE, page_no=9)]
+    calls = []
+    answer = _batch_json(_batch_row(1), _batch_row(2))
+    result = review_bid_checkpoints(
+        [manual, *cps], pages, full_bid_prefix=False, emit_manual=True, tenant_id="t",
+        pages_by_cp_id={str(cps[0]["id"]): pages[:1], str(cps[1]["id"]): pages[:2]},
+        model_client=FakeModelClient(settings, lambda req: calls.append(req) or answer, prompt_tokens=5),
+    )
+    assert not result.stats["full_bid_prefix"] and result.stats["batch_count"] == 1
+    assert result.total_cost_cny == D(".010") and result.stats["recheck_batch_calls"] == 1
+    assert result.results_by_cp_id[str(manual["id"])].findings[0].level == "need_human"
+    assert len(calls) == 2 and all('sent_page_nos="1,2"' in r.user_prompt and 'page="9"' not in r.user_prompt
+                                   for r in calls)
+
+
+def test_批审与单审重试都耗尽费用无重计(settings):
+    model = FakeModelClient(settings, "broken", prompt_tokens=6)
+    costs = []
+    for callback in (None, costs.append):
+        with pytest.raises(ModelOutputError) as err:
+            review_checkpoint_batch(_batch_cps(), [PAGE], tenant_id="t", model_client=model, on_cost=callback)
+        assert err.value.cost_cny + sum(costs) == D(".024")

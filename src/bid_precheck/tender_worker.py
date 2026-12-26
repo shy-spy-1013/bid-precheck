@@ -94,7 +94,10 @@ class TenderExecution:
                         except UniqueViolation:
                             self._fail(PROPOSAL_EXISTS)
                     else:
-                        self._publish(extract_tender_documents(pages, **options))
+                        self._publish(extract_tender_documents(
+                            pages, **options,
+                            switches_reasoning_effort=getattr(settings, "stage1_switches_reasoning_effort", None),
+                        ))
                 except ExtractionStopped:
                     self._fail(failure)  # 再锁行分辨取消、项目清理或已易主
                 except Exception as exc:

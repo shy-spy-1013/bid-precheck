@@ -19,6 +19,7 @@ import socket
 import threading
 from collections import OrderedDict
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Callable, Literal, Protocol
@@ -1203,28 +1204,35 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
     from .bm25_retrieval import BM25BidIndex, chunk_bid_pages_contextual
     from .pdf_parser import make_native_parse_handler
     from .quote_engine import extract_and_evaluate_quotes
-    from .retrieval import TOKENIZER_VERSION, prepare_page_chunks, retrieve_vector_pages
+    from .retrieval import TOKENIZER_VERSION, prepare_page_chunks, retrieve_vector_pages, write_page_chunks
     from .stage3_reviewer import (
         build_manual_checklist_findings, check_expired_certificates, compute_base_fingerprint,
-        review_single_checkpoint, skip_retrieval,
+        CheckpointBatch, build_static_bid_cache_key, is_low_risk, plan_checkpoint_batches,
+        plan_page_cluster_batches, review_checkpoint_batch, review_single_checkpoint,
+        should_use_full_bid_prefix, skip_retrieval,
     )
     from .stage3_segment_scan import fuse_three_way, scan_bid_segments
 
     parse = make_native_parse_handler(storage, cache, settings, vlm_client=vlm_client)
 
-    def prepare(ctx, page, text):
+    # 解析完成前无法按可读字数判断路由。启用整书时先写文字，长书再补向量。
+    early_embedding = None if settings.stage3_full_bid_prefix_enabled else embedding_client
+
+    def prepare_chunks(ctx, text, client):
         try:
-            chunks = prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text,
-                                         embedding_client=embedding_client)
+            return prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text, embedding_client=client)
         except ModelError as exc:
             logger.warning("页面向量不可用，仅准备文字切片（%s）", type(exc).__name__)
-            chunks = prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text)
+            return prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text)
+
+    def prepare(ctx, page, text):
+        chunks = prepare_chunks(ctx, text, early_embedding)
         ctx.prepared_pages.append((page["document_id"], page["page_no"], chunks))
 
-    def prepare_run(ctx):
-        model = embedding_client.model_name if embedding_client else None
+    def missing_pages(ctx, client):
+        model = client.model_name if client else None
         with db.tenant_tx(ctx.tenant_id) as conn:
-            pages = conn.execute(
+            return conn.execute(
                 """SELECT p.document_id,p.page_no,p.extracted_text
                      FROM app.documents d JOIN app.document_pages p
                        ON p.tenant_id=d.tenant_id AND p.document_id=d.id
@@ -1239,7 +1247,9 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                     ORDER BY p.document_id,p.page_no""",
                 (ctx.tenant_id, ctx.project_id, ctx.bid_batch_id, TOKENIZER_VERSION, model, model),
             ).fetchall()
-        for page in pages:
+
+    def prepare_run(ctx):
+        for page in missing_pages(ctx, early_embedding):
             if ctx.should_stop():
                 return
             prepare(ctx, page, page["extracted_text"])
@@ -1261,6 +1271,62 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
     def check_stop(ctx):
         if ctx.should_stop():
             raise CancelledError()
+
+    def embed_queries(ctx, checkpoints):
+        if embedding_client is None:
+            return {}
+        summaries = list(dict.fromkeys(row["summary"] for row in checkpoints))
+        vectors = {}
+        for start in range(0, len(summaries), 10):
+            check_stop(ctx)
+            batch = summaries[start:start + 10]
+            try:
+                result = embedding_client.embed(batch, tenant_id=ctx.tenant_id)
+                vectors.update(zip(batch, result, strict=True))
+            except CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("向量检索不可用，保留词面和分段扫描结果（%s）", type(exc).__name__)
+                return {}
+        return vectors
+
+    @dataclass
+    class RunReview:
+        pages: list[dict]
+        unreadable_pages: list[int]
+        deadline: object
+        switches: dict | None
+        full_bid: bool
+        cache_key: str | None = None
+        index: BM25BidIndex | None = None
+        by_page: dict = field(default_factory=dict)
+        hits: dict = field(default_factory=dict)
+        vectors: dict = field(default_factory=dict)
+        batches: dict[str, CheckpointBatch] = field(default_factory=dict)
+        in_flight: set[str] = field(default_factory=set)
+        results: dict[str, CheckpointReviewResult] = field(default_factory=dict)
+        warming: set = field(default_factory=set)
+        warmed: set = field(default_factory=set)
+
+    def retrieve(ctx, run, cp, vector_cache):
+        check_stop(ctx)
+        query = cp["summary"]
+        ranked = run.index.search_pages(query, category=cp.get("category", ""))
+        if query in run.vectors and query not in vector_cache:
+            check_stop(ctx)
+            try:
+                with db.tenant_tx(ctx.tenant_id) as conn:
+                    vector_cache[query] = retrieve_vector_pages(
+                        conn, tenant_id=ctx.tenant_id, project_id=ctx.project_id,
+                        bid_batch_id=ctx.bid_batch_id, query_embedding=run.vectors[query],
+                        embedding_model=embedding_client.model_name,
+                    )
+            except ModelError as exc:
+                logger.warning("向量检索不可用，保留词面和分段扫描结果（%s）", type(exc).__name__)
+                vector_cache[query] = []
+        keys = fuse_three_way([r[0] for r in ranked], vector_cache.get(query, []), run.hits.get(cp["id"], []),
+                              vector_weight=settings.stage3_vector_rrf_weight)
+        return [run.by_page[k] for k in keys if k in run.by_page][:settings.stage3_retrieval_top_k]
 
     def load_run(ctx, key):
         with ready:
@@ -1291,42 +1357,121 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
             pages, unreadable_pages = [], []
             for row in page_rows:
                 if row.get("parse_status", "ok") == "ok":
-                    pages.append(row)
+                    if (row.get("extracted_text") or "").strip():
+                        pages.append(row)
                 else:
                     unreadable_pages.append(row["page_no"])
+            projects = conn.execute(
+                "SELECT bid_deadline,outline_json FROM app.projects WHERE tenant_id=%s AND id=%s",
+                (ctx.tenant_id, ctx.project_id),
+            ).fetchall()
+            project = projects[0] if projects else {}
+            outline = project.get("outline_json")
+            switches = outline.get("tender_switches") if isinstance(outline, dict) else None
             checkpoints = []
-            if scan and pages:
+            full_bid = settings.stage3_full_bid_prefix_enabled and should_use_full_bid_prefix(
+                pages, max_pages=settings.stage3_full_bid_max_pages, max_chars=settings.stage3_full_bid_max_chars,
+            )
+            if settings.stage3_batch_review_enabled or (pages and not full_bid and (scan or embedding_client)):
                 rows = conn.execute(
-                    """SELECT id,summary,category,structured_spec_json FROM app.checkpoints
+                    """SELECT id,lineage_id,code,summary,category,severity,content_hash,structured_spec_json
+                         FROM app.checkpoints
                         WHERE tenant_id=%s AND project_id=%s AND checkpoint_set_id=%s
                           AND status <> 'deprecated' ORDER BY code,id""",
                     (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id),
                 ).fetchall()
                 checkpoints = [row for row in rows if not skip_retrieval(row)]
         check_stop(ctx)
-        index = BM25BidIndex(chunk_bid_pages_contextual(pages))
-        hits = {}
+        run = RunReview(pages, unreadable_pages, project.get("bid_deadline"), switches, full_bid)
+        sizes = dict(red_batch_size=settings.stage3_red_batch_size,
+                     yellow_batch_size=settings.stage3_yellow_batch_size,
+                     low_risk_batch_size=settings.stage3_low_risk_batch_size)
+        if full_bid:
+            run.cache_key = build_static_bid_cache_key(ctx.tenant_id, pages, switches)
+            if settings.stage3_batch_review_enabled:
+                batches = plan_checkpoint_batches(checkpoints, **sizes)
+                run.batches = {str(cp["id"]): batch for batch in batches for cp in batch.checkpoints}
+            return run
+
+        if pages and checkpoints and settings.stage3_full_bid_prefix_enabled and embedding_client is not None:
+            for page in missing_pages(ctx, embedding_client):
+                check_stop(ctx)
+                chunks = prepare_chunks(ctx, page["extracted_text"], embedding_client)
+                check_stop(ctx)
+                if any(c.vector for c in chunks):
+                    with db.tenant_tx(ctx.tenant_id) as conn:
+                        # 延后补片不经过任务最终写回，单独锁定并核对当前租约。
+                        lease = conn.execute(
+                            """SELECT 1 FROM app.review_jobs j
+                                 JOIN app.review_runs r ON r.tenant_id=j.tenant_id AND r.id=j.run_id
+                                WHERE j.tenant_id=%s AND j.run_id=%s AND j.id=%s
+                                  AND j.status='leased' AND j.attempt_count=%s
+                                  AND r.status='running' AND r.cancel_requested_at IS NULL
+                                FOR UPDATE OF j""",
+                            (ctx.tenant_id, ctx.run_id, ctx.job_id, ctx.attempt_count),
+                        ).fetchone()
+                        if not lease:
+                            raise CancelledError()
+                        write_page_chunks(conn, tenant_id=ctx.tenant_id, project_id=ctx.project_id,
+                                          document_id=page["document_id"], page_no=page["page_no"], chunks=chunks)
+        run.index = BM25BidIndex(chunk_bid_pages_contextual(pages))
 
         def charge(amount):
             ctx.cost_cny += amount
 
-        if checkpoints:
+        if pages and scan and checkpoints:
             check_stop(ctx)
             with ready:
                 scanned.add(key)
             try:
-                hits = scan_bid_segments(
+                run.hits = scan_bid_segments(
                     pages, checkpoints, tenant_id=ctx.tenant_id, model_client=model_client,
                     on_cost=charge, should_stop=ctx.should_stop,
+                    reasoning_effort=settings.stage3_segment_scan_reasoning_effort,
                 )
             except (ModelError, NotImplementedError, AssertionError) as exc:
                 check_stop(ctx)
                 logger.warning("分段扫描不可用，改用 BM25 检索（%s）", type(exc).__name__)
-        by_page = {(str(p["document_id"]), p["page_no"]): p for p in pages}
-        return index, by_page, hits, unreadable_pages
+        run.by_page = {(str(p["document_id"]), p["page_no"]): p for p in pages}
+        if pages:
+            run.vectors = embed_queries(ctx, checkpoints)
+        check_stop(ctx)
+        if settings.stage3_batch_review_enabled:
+            vector_cache = {}
+            selected = {str(cp["id"]): retrieve(ctx, run, cp, vector_cache) for cp in checkpoints}
+            batches = plan_page_cluster_batches(
+                checkpoints, selected, max_cluster_pages=settings.stage3_long_cluster_max_pages, **sizes,
+            )
+            run.batches = {str(cp["id"]): batch for batch in batches for cp in batch.checkpoints}
+            # 已固化每批页集，无需在 LRU 内同时保留索引、查询向量和扫描结果。
+            run.index = None
+            run.by_page.clear()
+            run.vectors.clear()
+            run.hits.clear()
+        return run
 
-    def get_run(ctx):
-        key = (ctx.tenant_id, ctx.project_id, ctx.run_id, ctx.bid_batch_id)
+    active = {}
+
+    @contextmanager
+    def use_run(ctx):
+        key = (ctx.tenant_id, ctx.project_id, ctx.run_id, ctx.bid_batch_id, ctx.checkpoint_set_id)
+        with ready:
+            active[key] = active.get(key, 0) + 1
+        try:
+            yield get_run(ctx, key)
+        finally:
+            with ready:
+                active[key] -= 1
+                if not active[key]:
+                    del active[key]
+                # 不淘汰正在调用或有兄弟任务等待的轮次。
+                for candidate in list(runs):
+                    if len(runs) <= 16:
+                        break
+                    if candidate not in active:
+                        del runs[candidate]
+
+    def get_run(ctx, key):
         with ready:
             while key in building:
                 check_stop(ctx)
@@ -1340,62 +1485,74 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
             result = load_run(ctx, key)
             with ready:
                 runs[key] = result
-                if len(runs) > 16:
-                    runs.popitem(last=False)
             return result
         finally:
             with ready:
                 building.remove(key)
                 ready.notify_all()
 
+    def single_flight(ctx, run, options):
+        cp_id = str(ctx.checkpoint["id"])
+        batch = run.batches[cp_id]
+        effort = options["reasoning_effort"]
+        with ready:
+            while True:
+                check_stop(ctx)
+                if cp_id in run.results:
+                    return run.results[cp_id]
+                if batch.batch_id not in run.in_flight and effort not in run.warming:
+                    run.in_flight.add(batch.batch_id)
+                    if run.full_bid and effort not in run.warmed:
+                        run.warming.add(effort)
+                    break
+                ready.wait(timeout=0.25)
+
+        def charge(amount):
+            ctx.cost_cny += amount
+
+        try:
+            check_stop(ctx)
+            result = review_checkpoint_batch(
+                list(batch.checkpoints), run.pages if run.full_bid else list(batch.pages),
+                **options, should_stop=ctx.should_stop, on_cost=charge,
+            )
+            check_stop(ctx)
+            # 只有整批齐全才发布。失败时不留下半批结果，等待者可重新接手。
+            completed = {str(cp["id"]): replace(result.results[str(cp["id"])], cost_cny=Decimal(0))
+                         for cp in batch.checkpoints}
+            with ready:
+                run.results.update(completed)
+                run.warmed.add(effort)
+            return replace(completed[cp_id], cost_cny=result.cost_cny)
+        finally:
+            with ready:
+                run.in_flight.remove(batch.batch_id)
+                run.warming.discard(effort)
+                ready.notify_all()
+
     def check_checkpoint(ctx):
         check_stop(ctx)
-        query = ctx.checkpoint["summary"]
-        pages = []
-        unreadable_pages = []
-        by_page = {}
-        deadline = None
-        switches = None
+        cp = ctx.checkpoint
+        if skip_retrieval(cp):
+            return CheckpointReviewResult([])
         before = ctx.cost_cny
-        top_k = settings.stage3_retrieval_top_k
-        if not skip_retrieval(ctx.checkpoint):
-            index, by_page, hits, unreadable_pages = get_run(ctx)
-            ranked = index.search_pages(query, category=ctx.checkpoint.get("category", ""))
-            with db.tenant_tx(ctx.tenant_id) as conn:
-                projects = conn.execute(
-                    "SELECT bid_deadline,outline_json FROM app.projects WHERE tenant_id=%s AND id=%s",
-                    (ctx.tenant_id, ctx.project_id),
-                ).fetchall()
-                if projects:
-                    deadline = projects[0].get("bid_deadline")
-                    outline = projects[0].get("outline_json")
-                    if isinstance(outline, dict):
-                        switches = outline.get("tender_switches")
+        with use_run(ctx) as run:
+            scan_cost = ctx.cost_cny - before
             check_stop(ctx)
-            vector_pages = []
-            if embedding_client is not None:
-                try:
-                    vector = embedding_client.embed([query], tenant_id=ctx.tenant_id)[0]
-                    check_stop(ctx)
-                    with db.tenant_tx(ctx.tenant_id) as conn:
-                        vector_pages = retrieve_vector_pages(
-                            conn, tenant_id=ctx.tenant_id, project_id=ctx.project_id,
-                            bid_batch_id=ctx.bid_batch_id, query_embedding=vector,
-                            embedding_model=embedding_client.model_name,
-                        )
-                except ModelError as exc:
-                    logger.warning("向量检索不可用，保留词面和分段扫描结果（%s）", type(exc).__name__)
-            keys = fuse_three_way([r[0] for r in ranked], vector_pages, hits.get(ctx.checkpoint["id"], []),
-                                  vector_weight=settings.stage3_vector_rrf_weight)
-            pages = [by_page[k] for k in keys if k in by_page][:top_k]
-        check_stop(ctx)
-        review = review_single_checkpoint(ctx.checkpoint, pages, tenant_id=ctx.tenant_id,
-                                          model_client=model_client, bid_deadline=deadline,
-                                          tender_switches=switches, emit_manual=False,
-                                          all_pages=list(by_page.values()),
-                                          unreadable_pages=unreadable_pages,
-                                          red_pass_recheck=settings.stage3_red_pass_recheck_enabled)
-        return replace(review, cost_cny=review.cost_cny + (ctx.cost_cny - before))
+            options = dict(
+                tenant_id=ctx.tenant_id, model_client=model_client, bid_deadline=run.deadline,
+                reasoning_effort=settings.stage3_low_risk_reasoning_effort if is_low_risk(cp) else None,
+                tender_switches=run.switches, emit_manual=False, all_pages=run.pages,
+                unreadable_pages=run.unreadable_pages, cache_key=run.cache_key,
+                red_pass_recheck=settings.stage3_red_pass_recheck_enabled,
+            )
+            if settings.stage3_batch_review_enabled:
+                review = single_flight(ctx, run, options)
+            else:
+                pages = run.pages if run.full_bid else retrieve(ctx, run, cp, {})
+                check_stop(ctx)
+                review = review_single_checkpoint(cp, pages, **options)
+            return replace(review, cost_cny=review.cost_cny + scan_cost)
 
     def check_quotes(ctx):
         with db.tenant_tx(ctx.tenant_id) as conn:
@@ -1427,6 +1584,7 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
         items, findings, cost = extract_and_evaluate_quotes(
             pages, limits, tenant_id=ctx.tenant_id, model_client=model_client,
             on_cost=charge, should_stop=ctx.should_stop,
+            reasoning_effort=settings.stage3_quote_reasoning_effort,
         )
         deadline = pages[0].get("bid_deadline") if pages else None
         if deadline and not ctx.should_stop():
