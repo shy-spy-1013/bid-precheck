@@ -1,5 +1,8 @@
 # 招标合规预审工作台（bid-precheck）
 
+[![CI](https://github.com/shy-spy-1013/bid-precheck/actions/workflows/ci.yml/badge.svg)](https://github.com/shy-spy-1013/bid-precheck/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 面向政企公开招投标场景的**「招标拆解铺框 + 交标前全量合规预检」工作台（早期预览版）**：把上百页的招标文件拆成带原文出处的关键要点表与投标文件目录；在定稿导出、打印盖章前，对投标文件 PDF 做全量核查、报价算术与最高限价校验、证照有效期提醒，并在右侧原文分屏高亮定位跳转。
 
 > 非通用聊天机器人（Non-Chatbot）：采用流程驱动、版本不可变、人工处置写操作记录与结标物理清理的工程化设计，聚焦「守住不因低级疏漏导致的废标底线」。
@@ -104,3 +107,9 @@ bash scripts/verify_db.sh                 # 数据库账号、隔离与字符集
 - **独立主观方案评分模块**：与合规预检硬门槛解耦，单独评估技术方案完整度与响应质量。
 - **持续压测与信创适配**：扩充跨行业与复杂扫描件样本，持续验证超长文档耗时及国产数据库适配。
 - **明确不做**：公章/手写签字视觉真伪鉴定、自动代写整本标书、中标概率预测。
+
+---
+
+## 开源协议
+
+本项目采用 [MIT License](LICENSE) 开源。

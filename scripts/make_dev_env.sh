@@ -8,7 +8,7 @@ if [ -f .env ]; then
   exit 0
 fi
 
-rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1"; }
+rand() { dd if=/dev/urandom bs=2048 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c 1-"$1"; }
 
 sed -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$(rand 24)/" \
     -e "s/^APP_OWNER_PASSWORD=.*/APP_OWNER_PASSWORD=$(rand 24)/" \

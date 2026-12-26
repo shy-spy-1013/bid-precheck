@@ -2,6 +2,7 @@
 name = "bid-precheck"
 version = "0.1.0"
 description = "招标合规预审工作台后端"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115",

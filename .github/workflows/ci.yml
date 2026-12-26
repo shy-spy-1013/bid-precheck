@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run frontend regression tests
+        run: node --test tests/frontend_regression.mjs
+
+  backend-and-db:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.3"
+          enable-cache: true
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Generate CI .env
+        run: bash scripts/make_dev_env.sh
+      - name: Start PostgreSQL and SeaweedFS
+        run: docker compose up -d db s3 --wait
+      - name: Run database migrations
+        run: docker compose run --rm migrate up
+      - name: Verify database setup and permissions
+        run: bash scripts/verify_db.sh
+      - name: Verify S3 storage
+        run: uv run scripts/verify_s3.py
+      - name: Run database SQL tests
+        run: bash scripts/test_db.sh
+      - name: Run backend tests
+        run: uv run pytest -q
+      - name: Tear down services
+        if: always()
+        run: docker compose down -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image and run built-in smoke check
+        run: docker build -t bid-precheck:ci .
