@@ -67,7 +67,7 @@ def output(doc=DOC):
     )
 
 
-def fake(content, *, switches="{}"):
+def fake(content, *, switches="{}", prompt_tokens=1000):
     config = Settings(_env_file=None, app_web_password="test", s3_access_key="test", s3_secret_key="test",
                       llm_max_retries=0, llm_input_price_cny_per_1m=1)
 
@@ -75,7 +75,7 @@ def fake(content, *, switches="{}"):
         reply = switches if request.purpose == "stage1_extract_switches" else content
         return reply(request) if callable(reply) else reply
 
-    return FakeModelClient(config, respond, prompt_tokens=1000)
+    return FakeModelClient(config, respond, prompt_tokens=prompt_tokens)
 
 
 def extract(pages, *outputs, **kwargs):
@@ -1762,3 +1762,14 @@ def test_同页短句相似度与跨页短句隔离():
              cp(ref(n=2), summary="须提供证照原件")]
     result, _ = extract([page(1, TEXT), page(2, TEXT)], dict(checkpoints=items))
     assert [r["summary"] for r in result.checkpoints] == ["须提供证照原件"] * 2
+
+
+def test_集成_小额调用按任务累计后落库(client, stage_db):
+    base, doc = upload(client)
+    job = queue(client, base)
+    model = fake(json.dumps(output(doc)), prompt_tokens=40)
+    assert ReviewWorker(stage_db, tender_model_client=model).run_once()
+    result = client.get(job).json()
+    assert result["status"] == "completed"
+    # 总开关和正文各 0.00004 元，逐笔四舍五入会变成零。
+    assert Decimal(result["cost_cny"]) == Decimal("0.0001")

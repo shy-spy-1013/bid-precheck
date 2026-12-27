@@ -25,6 +25,9 @@ class UnsafeConfigError(RuntimeError):
 
 
 def check_startup_safety(settings: Settings) -> None:
+    if settings.app_env == "prod" and not settings.session_cookie_secure:
+        logger.warning("生产配置未启用 SESSION_COOKIE_SECURE，会话 Cookie 可经明文 HTTP 发送。"
+                       "对外部署请启用 HTTPS 并设置 SESSION_COOKIE_SECURE=true。")
     if settings.dev_identity_switch and settings.app_env != "dev":
         raise UnsafeConfigError(
             "拒绝启动：开发期切换身份（DEV_IDENTITY_SWITCH）只能在 APP_ENV=dev 下打开。"

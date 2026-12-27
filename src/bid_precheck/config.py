@@ -4,6 +4,8 @@
 不会意外打开开发后门。本地开发用 scripts/run_dev.sh 启动，它会显式设成开发环境。
 """
 
+import hashlib
+import json
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
@@ -14,7 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RED_BATCH_SIZE = 5
-DEFAULT_YELLOW_BATCH_SIZE = 10
+DEFAULT_YELLOW_BATCH_SIZE = 6
 DEFAULT_LOW_RISK_BATCH_SIZE = 16
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
 OptionalEffort = Annotated[
@@ -65,7 +67,7 @@ class Settings(BaseSettings):
     llm_reasoning_effort: OptionalEffort = None
     stage1_switches_reasoning_effort: OptionalEffort = "none"
     stage3_vlm_reasoning_effort: OptionalEffort = None
-    stage3_quote_reasoning_effort: OptionalEffort = "none"
+    stage3_quote_reasoning_effort: OptionalEffort = None
     stage3_segment_scan_reasoning_effort: OptionalEffort = "none"
     stage3_low_risk_reasoning_effort: OptionalEffort = "none"
     llm_timeout_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
@@ -165,6 +167,33 @@ class Settings(BaseSettings):
     @classmethod
     def _empty_session_setting(cls, value, info: ValidationInfo):
         return cls.model_fields[info.field_name].default if value == "" else value
+
+    def worker_config_fingerprint(self) -> dict:
+        # 正向清单。连接地址也可能含认证参数，不参与输出或摘要计算。
+        fields = {
+            "app_env", "worker_pool_min", "worker_pool_max", "worker_concurrency", "worker_parse_only",
+            "worker_lease_seconds", "worker_heartbeat_seconds", "worker_poll_interval_seconds",
+            "worker_retry_base_delay_seconds", "worker_retry_max_delay_seconds",
+            "pdf_cache_max_bytes", "pdf_cache_ttl_seconds", "header_crop_ratio", "footer_crop_ratio",
+            "scan_image_min_area_ratio", "llm_model", "llm_reasoning_effort", "llm_timeout_seconds",
+            "llm_max_retries", "llm_global_max_concurrency", "llm_tenant_max_concurrency",
+            "llm_input_price_cny_per_1m", "llm_cached_input_price_cny_per_1m", "llm_output_price_cny_per_1m",
+            "vlm_enabled", "vlm_model", "vlm_render_dpi", "embedding_model", "embedding_timeout_seconds",
+            "stage1_switches_reasoning_effort", "stage3_vlm_reasoning_effort", "stage3_quote_reasoning_effort",
+            "stage3_segment_scan_reasoning_effort", "stage3_low_risk_reasoning_effort",
+            "stage3_full_bid_prefix_enabled", "stage3_full_bid_max_pages", "stage3_full_bid_max_chars",
+            "stage3_batch_review_enabled", "stage3_red_batch_size", "stage3_yellow_batch_size",
+            "stage3_low_risk_batch_size", "stage3_long_cluster_max_pages", "stage3_retrieval_top_k",
+            "stage3_llm_segment_scan_enabled", "stage3_red_pass_recheck_enabled", "stage3_vector_rrf_weight",
+        }
+        config = self.model_dump(mode="json", include=fields)
+        config["worker_pool_max"] = max(self.worker_pool_max, self.worker_concurrency + 2)
+        config["vlm_model"] = (self.vlm_model or "").strip() or self.llm_model
+        for name in fields:
+            if name.endswith("_reasoning_effort") and config[name] is None:
+                config[name] = self.llm_reasoning_effort
+        raw = json.dumps(config, sort_keys=True, separators=(",", ":"))
+        return {"config": config, "sha256": hashlib.sha256(raw.encode()).hexdigest()[:16]}
 
     def web_conninfo(self) -> str:
         if not (self.app_web_password and self.app_web_password.strip()):

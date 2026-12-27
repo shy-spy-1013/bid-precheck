@@ -371,7 +371,7 @@ def test_扫描回退与开关(settings, mode, caplog):
     assert "不可打印原文" not in caplog.text
 
 
-def test_缓存上限及淘汰后不重复扫描(settings):
+def test_十七轮交错不重复扫描(settings):
     ctx = context()
     db = RunDB(ctx)
     scans = []
@@ -385,7 +385,7 @@ def test_缓存上限及淘汰后不重复扫描(settings):
     handlers = make_stage3_handlers(db, None, None, settings, model_client=FakeModelClient(settings, respond))
     for run in [ctx] + [replace(ctx, run_id=uuid4()) for _ in range(16)] + [ctx]:
         handlers.check_checkpoint(run)
-    assert db.loads == 18 and len(scans) == 17
+    assert db.loads == len(scans) == 17
 
 
 def test_取消传到工作线程并保留已付费请求(settings):
@@ -461,20 +461,20 @@ def test_并发在途失败也完整结算(settings):
     assert charges == [D(".007")]
 
 
-def test_三路融合保留词面前八页并按向量顺序补两页():
+def test_三路融合重复页只按首次排名计分():
     bm = [(DOC, n) for n in (8, 1, 4, 3, 2, 6, 7, 5, 9, 10, 11)]
     extra = (DOC, 12)
     vectors = [bm[7], extra, extra, bm[9], (DOC, 13)]
     assert fuse_three_way([bm[0], *bm, bm[8]], vectors, []) == [
-        *bm[:8], extra, bm[9], bm[8], bm[10],
+        bm[7], bm[0], bm[9], *bm[1:7], bm[8], bm[10], extra, (DOC, 13),
     ]
 
 
-def test_三路融合自定义槽位与分段命中():
+def test_三路融合向量上限与分段命中():
     a, b, c = ("z", 1), ("y", 2), ("a", 3)
-    assert fuse_three_way([a, b], [b, c], [], vector_weight=2) == [a, b, c]
-    assert fuse_three_way([a, b], [c, (DOC, 4)], [], keep_bm25=1, max_vector=1) == [a, c, b]
-    assert fuse_three_way([a, b], [c], [], keep_bm25=-1) == [c, a, b]
+    assert fuse_three_way([a, b], [b, c], [], vector_weight=2) == [b, c, a]
+    assert fuse_three_way([a, b], [c, (DOC, 4)], [], vector_weight=1, max_vector=1) == [a, c, b]
+    assert fuse_three_way([a, b], [c], [], vector_weight=1.01) == [c, a, b]
     assert fuse_three_way([a], [b], [(c, "high")]) == [c, a, b]
 
 
@@ -557,3 +557,120 @@ def test_页面向量构建失败后仍可准备文字切片(settings, caplog):
     (_, _, chunks), = ctx.prepared_pages
     assert chunks[0].tokens and chunks[0].vector is None
     assert "不可打印的切片内容" not in caplog.text
+
+
+@pytest.mark.parametrize("count", [0, 5, 11, 30])
+@pytest.mark.parametrize("position", [1, 26, 51])
+def test_直接证据不受间接证据数量和页序影响(count, position):
+    key = (DOC, position)
+    others = [(DOC, i) for i in range(1, 52) if i != position]
+    hits = sorted([(p, "medium") for p in others[:count]] + [(key, "high")])
+    assert fuse_s6a_with_llm(others[-20:], hits)[0] == key
+    # 反向词面排序让低词面名次叠加最高的间接票。
+    assert key in fuse_s6a_with_llm(others[:10][::-1], hits)[:10]
+    assert fuse_s6a_with_llm([], [(key, "medium"), *hits, (key, "high")]).count(key) == 1
+
+
+def test_向量权重连续改变排名且零权重完全排除():
+    bm = [(DOC, i) for i in range(1, 11)]
+    extra = (DOC, 99)
+    rankings = [fuse_three_way(bm, [extra], [], vector_weight=w) for w in (0, 0.1, 1, 2)]
+    assert rankings[0] == bm
+    assert [row.index(extra) for row in rankings[1:]] == [10, 1, 0]
+    # 交叉点为 16 / (15 + 5)，紧邻交叉点的两个权重也应生效。
+    assert [fuse_three_way(bm, [extra], [], vector_weight=w).index(extra)
+            for w in (0.7999, 0.8001)] == [5, 4]
+
+
+@pytest.mark.parametrize("n", [49, 50, 51, 500])
+def test_整书阈值与分段边界(n):
+    from bid_precheck.stage3_reviewer import should_use_full_bid_prefix
+
+    pages = [page(i) for i in range(1, n+1)]
+    assert should_use_full_bid_prefix(pages) == (n <= 50)
+    segments = segment_pages(build_indexed_pages(pages))
+    assert [len(s.pages) for s in segments] == [12] * (n // 12) + ([n % 12] if n % 12 else [])
+    assert [p.page_no for s in segments for p in s.pages] == list(range(1, n+1))
+
+
+@pytest.mark.parametrize("rounds,limit,mode", [
+    (16, 256, "normal"), (17, 256, "normal"), (17, 16, "forced"),
+    (17, 16, "cancelled"), (17, 16, "completed"), (17, 16, "failed"),
+    (1, 256, "restart"), (1, 256, "interrupted"),
+])
+def test_长书交错关键页和批审费用(settings, rounds, limit, mode):
+    settings.stage3_batch_review_enabled = settings.stage3_full_bid_prefix_enabled = True
+    settings.stage3_vector_rrf_weight = 0
+    settings.llm_input_price_cny_per_1m = D(1)
+    ctx = context()
+    runs = [ctx] + [replace(ctx, run_id=uuid4()) for _ in range(rounds - 1)]
+    ended, scans, batches = set(), [], []
+    pages = [dict(page(i, TEXT if i == 51 else "质保期三年"), parse_route="native") for i in range(1, 52)]
+    assert (DOC, 51) not in [p[0] for p in BM25BidIndex(chunk_bid_pages_contextual(pages)).search_pages(CP["summary"])]
+
+    class DB(RunDB):
+        def execute(self, sql, args):
+            if "FROM app.review_runs" in sql:
+                assert args[0] == ctx.tenant_id and all(f"'{s}'" in sql for s in ("completed", "cancelled", "failed"))
+                return SimpleNamespace(fetchall=lambda: [dict(id=i) for i in args[1] if i in ended])
+            if "FROM app.documents" in sql:
+                self.loads += 1
+                return SimpleNamespace(fetchall=lambda: pages)
+            return super().execute(sql, args)
+
+    db = DB(ctx)
+    db.checkpoints = [dict(CP, id=uuid4(), code=f"K{i}") for i in range(3)]
+    cids = ["C01", "C02", "C03"]
+    cancel = Event()
+
+    def respond(req):
+        if req.purpose == "stage3_segment_scan":
+            scans.append(req)
+            if mode == "interrupted" and not cancel.is_set():
+                cancel.set()
+            hits = [dict(gid="G051", relevance="high")] if 'gid="G051"' in req.user_prompt else []
+            return json.dumps(dict(matches=[dict(cid=cid, pages=hits) for cid in cids]))
+        assert req.purpose == "stage3_checkpoint_batch"
+        batches.append(req)
+        assert TEXT in req.user_prompt and 'page="51"' in req.user_prompt
+        assert 'candidate_pages="51" truncated="true"' in req.user_prompt
+        return json.dumps(dict(results=[dict(cid=cid, status="gap", diff_reason="不符",
+                                             evidence_refs=[dict(doc_id=DOC, page=51, quote=TEXT)]) for cid in cids]))
+
+    model = FakeModelClient(settings, respond, prompt_tokens=40)
+    embedding = Mock()
+
+    def create():
+        return make_stage3_handlers(db, None, None, settings, model_client=model, embedding_client=embedding,
+                                    max_cached_runs=limit)
+
+    handlers = create()
+
+    def review(run, index):
+        cp = db.checkpoints[index]
+        job = replace(run, checkpoint=cp, target_id=cp["id"], job_id=uuid4())
+        result = handlers.check_checkpoint(job)
+        finding, = result.findings
+        assert finding.checkpoint_id == cp["id"] and finding.evidence_refs_json[0]["bid_page"] == 51
+        assert job.cost_cny == result.cost_cny
+        return result.cost_cny
+
+    if mode == "interrupted":
+        stopped = replace(ctx, cancel_event=cancel, checkpoint=db.checkpoints[0])
+        with pytest.raises(CancelledError):
+            handlers.check_checkpoint(stopped)
+        assert stopped.cost_cny == len(scans) * D("0.00004") > 0 and not batches
+        scans.clear()
+    for i, run in enumerate(runs):
+        if i == 16 and mode in ("completed", "cancelled", "failed"):
+            ended.add(runs[1].run_id)  # 比首轮新，按终态优先淘汰
+        assert review(run, 0) == D("0.00024")
+    if mode == "restart":
+        handlers = create()
+    reloads = int(mode in ("forced", "restart"))
+    assert review(ctx, 1) == reloads * D("0.00024")
+    assert review(ctx, 2) == 0
+    assert len(scans) == 5 * (rounds + reloads)
+    assert len(batches) == rounds + reloads
+    assert db.loads == rounds + reloads + int(mode == "interrupted")
+    embedding.embed.assert_not_called()

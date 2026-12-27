@@ -133,53 +133,30 @@ def fuse_s6a_with_llm(
     s6a_cands: list[tuple[str, int]],
     llm_hits: list[tuple[tuple[str, int], str]],
 ) -> list[tuple[str, int]]:
-    """按词面名次和全局命中顺序加权，重复标记只计最强的一票。"""
-    s6a_rank = {cand: r for r, cand in enumerate(s6a_cands, 1)}
-    llm_best: dict[tuple[str, int], tuple[str, int]] = {}
-    for k, (cand, rel) in enumerate(llm_hits, 1):
-        prev = llm_best.get(cand)
-        if prev is None or (rel == "high" and prev[0] != "high"):
-            llm_best[cand] = (rel, k)
-
-    all_cands = list(dict.fromkeys([*s6a_cands, *llm_best.keys()]))
-    scored: list[tuple[float, int, tuple[str, int]]] = []
-    for cand in all_cands:
-        sc = 0.0
-        if cand in s6a_rank:
-            sc += 1.0 / (15.0 + s6a_rank[cand])
-        if cand in llm_best:
-            rel, k = llm_best[cand]
-            base = 0.065 if rel == "high" else 0.030
-            sc += base / (1.0 + 0.08 * (k - 1))
-        scored.append((sc, s6a_rank.get(cand, 999999), cand))
-
-    scored.sort(key=lambda x: (-x[0], x[1], x[2][0], x[2][1]))
-    return [cand for _, _, cand in scored]
+    """分段命中按相关度分别衰减，前面的间接证据不消耗直接证据的名次。"""
+    return fuse_three_way(s6a_cands, [], llm_hits, vector_weight=0)
 
 
 def fuse_three_way(
-    s6a_pages, vector_pages, llm_hits, *,
-    vector_weight: float = 0.35, keep_bm25: int = 8, max_vector: int = 2,
+    s6a_pages, vector_pages, llm_hits, *, vector_weight: float = 0.35,
+    max_vector: int | None = None,
 ):
-    """保留 BM25 前排，在分段扫描融合前补入向量页。正权重仅启用向量。"""
-    if not vector_pages or vector_weight <= 0 or max_vector <= 0:
-        return fuse_s6a_with_llm(s6a_pages, llm_hits)
+    """各路按唯一页排名。向量权重为零时不引入向量独占页。"""
+    bm_rank = {p: r for r, p in enumerate(dict.fromkeys(s6a_pages), 1)}
+    scores = {p: 1 / (15 + rank) for p, rank in bm_rank.items()}
+    if vector_weight > 0:
+        for rank, page in enumerate(dict.fromkeys(vector_pages), 1):
+            if max_vector is not None and rank > max_vector:
+                break
+            scores[page] = scores.get(page, 0) + vector_weight / (15 + rank)
 
-    bm_unique = list(dict.fromkeys(s6a_pages))
-    split = max(0, keep_bm25)
-    merged = bm_unique[:split]
-    seen = set(merged)
-    added = 0
-    for page in dict.fromkeys(vector_pages):
-        if page in seen:
-            continue
-        merged.append(page)
-        seen.add(page)
-        added += 1
-        if added >= max_vector:
-            break
-    merged.extend(page for page in bm_unique[split:] if page not in seen)
-    return fuse_s6a_with_llm(merged, llm_hits)
+    high = dict.fromkeys(page for page, rel in llm_hits if rel == "high")
+    medium = dict.fromkeys(page for page, rel in llm_hits if rel == "medium" and page not in high)
+    # 词面第十名与最强 medium 叠加也小于首个 high，避免反序重叠时挤走直接证据。
+    for pages, weight in ((high, 0.065), (medium, 0.024)):
+        for k, page in enumerate(pages):
+            scores[page] = scores.get(page, 0) + weight / (1 + 0.08 * k)
+    return sorted(scores, key=lambda p: (-scores[p], bm_rank.get(p, len(bm_rank) + 1), p))
 
 
 def _checkpoint_key(checkpoint):

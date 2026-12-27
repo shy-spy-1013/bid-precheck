@@ -348,3 +348,24 @@ def test_empty_session_settings(monkeypatch):
     monkeypatch.setenv("SESSION_TTL_SECONDS", "")
     settings = Settings()
     assert settings.session_cookie_secure is False and settings.session_ttl_seconds == 604800
+
+
+def test_cookie_revocation_across_clients(prod, accounts):
+    admin, member, _ = accounts
+    with TestClient(create_app(prod.app.state.settings), base_url="https://testserver") as peer:
+        result = login(prod, member["email"])
+        flags = {value.strip().lower() for value in result.headers["set-cookie"].split(";")}
+        assert {"secure", "httponly"} <= flags
+        peer.cookies.update(result.cookies)
+        assert peer.get("/api/me").status_code == 200
+        assert prod.post("/api/auth/logout").status_code == 200
+        assert peer.get("/api/me").status_code == 401
+        assert login(peer, member["email"]).status_code == 200
+        assert login(prod, member["email"]).status_code == 200
+        assert prod.post("/api/auth/change-password", json={"old_password": PASSWORD, "new_password": NEW}).status_code == 200
+        assert peer.get("/api/me").status_code == 401
+        assert prod.get("/api/me").status_code == 200
+        assert login(peer, admin["email"]).status_code == 200
+        reset = f"{USERS}/{member['id']}/reset-password"
+        assert peer.post(reset, json={"new_password": PASSWORD}).status_code == 200
+        assert prod.get("/api/me").status_code == 401

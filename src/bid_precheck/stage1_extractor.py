@@ -796,11 +796,15 @@ def extract_addendum_diff(
     segments = build_segments(originals.values(), target_chars=target_chars, max_chars=max_chars,
                               overlap_pages=overlap_pages)
     active = {}
+    snapshots = {}
     for cp in base_checkpoints:
         if cp.get("status") == "deprecated":
             continue
         lineage = str(cp["lineage_id"]).lower()
         first = (cp.get("source_refs_json") or [{}])[0]
+        snapshots[lineage] = dict(base_version=cp.get("version"), base_content_hash=cp.get("content_hash"),
+                                  base_summary=cp["summary"], base_code=cp.get("code"),
+                                  base_category=cp.get("category"), base_severity=cp.get("severity"))
         active[lineage] = dict(lineage_id=lineage, code=cp.get("code"), category=cp.get("category"),
                                severity=cp.get("severity"), summary=cp.get("summary"),
                                lot_code=cp.get("lot_code") or first.get("lot_code") or "DEFAULT",
@@ -859,6 +863,8 @@ def extract_addendum_diff(
                     previous.extend(r for r in refs if r not in previous)
                 continue
             data = item.model_dump(mode="json")
+            if old:
+                data.update(snapshots[lineage])
             if old and "is_star_clause" not in item.model_fields_set:
                 data["is_star_clause"] = old["is_star_clause"]
             merged[key] = dict(data, lineage_id=lineage, lot_code=lot, source_refs=refs)

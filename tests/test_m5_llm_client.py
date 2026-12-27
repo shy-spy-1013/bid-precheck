@@ -80,8 +80,9 @@ def test_defaults_without_key_and_blank_keys():
 def test_reasoning_effort_env(monkeypatch, value):
     names = [n for n in Settings.model_fields if n.endswith("_reasoning_effort")]
     defaults = settings()
+    inherited = {"llm_reasoning_effort", "stage3_vlm_reasoning_effort", "stage3_quote_reasoning_effort"}
     for name in names:
-        expected = None if name in {"llm_reasoning_effort", "stage3_vlm_reasoning_effort"} else "none"
+        expected = None if name in inherited else "none"
         assert getattr(defaults, name) == expected
         monkeypatch.setenv(name.upper(), value)
     config = settings()
@@ -272,10 +273,10 @@ def test_optional_reasoning_effort_kwarg(effort):
 
 @pytest.mark.parametrize("total,extra,cost,reasoning", [
     (1200, {}, "0.0032", None),
-    (2000, {"completion_tokens_details": None}, "0.0080", 800),
+    (2000, {"completion_tokens_details": None}, "0.008", 800),
     (900, {}, "0.0032", None),
     (1200, {"completion_tokens_details": {"reasoning_tokens": 100}}, "0.0032", 100),
-    (2000, {"completion_tokens_details": {"reasoning_tokens": 800}}, "0.0080", 800),
+    (2000, {"completion_tokens_details": {"reasoning_tokens": 800}}, "0.008", 800),
     (1200, {"completion_tokens_details": {"reasoning_tokens": SECRET}}, "0.0032", None),
 ])
 def test_wire_reasoning_billing_and_trace(caplog, total, extra, cost, reasoning):
@@ -283,7 +284,8 @@ def test_wire_reasoning_billing_and_trace(caplog, total, extra, cost, reasoning)
     usage = {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": total, **extra}
     with wire(lambda req: response(usage=usage), pytest.fail) as client:
         result = client.call(REQUEST)
-    assert result.usage == ModelUsage(1000, 200, total, Decimal(cost), reasoning_tokens=reasoning or 0)
+    assert result.usage == ModelUsage(1000, 200, total, Decimal(cost), reasoning_tokens=reasoning or 0,
+                                      usage_known=extra.get("completion_tokens_details") != {"reasoning_tokens": SECRET})
     span, = spans(caplog)
     assert span["attributes"]["cost_cny"] == cost
     assert span["attributes"]["reasoning_tokens"] == (reasoning or 0)
@@ -327,7 +329,7 @@ def test_malformed_usage_details_do_not_discount(bad):
                  prompt_tokens_details=dict(cached_tokens=bad),
                  completion_tokens_details=dict(reasoning_tokens=bad))
     with wire(lambda req: response(usage=usage), pytest.fail, llm_cached_input_price_cny_per_1m=0) as client:
-        assert client.call(REQUEST).usage == ModelUsage(1000, 200, 1200, Decimal("0.0032"))
+        assert client.call(REQUEST).usage == ModelUsage(1000, 200, 1200, Decimal("0.0032"), usage_known=False)
 
 
 def test_segment_cache_key_reaches_http_header():
@@ -388,16 +390,16 @@ def test_wire_retry_billing_trace_and_privacy(caplog):
         }
     assert result.model == "served-model" and result.finish_reason == "stop"
     assert result.parsed == Result(page=7) and BODY in result.content
-    assert result.usage == ModelUsage(100, 25, 125, Decimal("0.0004"))
+    assert result.usage == ModelUsage(100, 25, 125, Decimal("0.00035"))
     assert result.retries == result.pii_redaction_count == 2
     child, outer = spans(caplog)
     assert child["name"] == "llm.call" and child["status"] == "ok"
     assert child["trace_id"] == parent.trace_id == outer["trace_id"]
     assert child["parent_span_id"] == parent.span_id
     assert child["attributes"] == {
-        "purpose": "generic", "cached_tokens": 0, "reasoning_tokens": 0,
+        "purpose": "generic", "usage_known": True, "cached_tokens": 0, "reasoning_tokens": 0,
         "prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125,
-        "cost_cny": "0.0004", "retries": 2, "pii_redaction_count": 2,
+        "cost_cny": "0.00035", "retries": 2, "pii_redaction_count": 2,
     }
     assert_private(caplog)
 
@@ -446,7 +448,7 @@ def test_wire_bad_outputs_never_retried(content, finish, schema, caplog):
     assert len(calls) == 1
     span, = spans(caplog)
     assert span["error"] == "ModelOutputError"
-    assert span["attributes"]["cost_cny"] == "0.0004"
+    assert span["attributes"]["cost_cny"] == "0.00035"
     assert_private(caplog, err)
 
 
@@ -540,7 +542,7 @@ def test_wire_plain_text_and_missing_usage(caplog):
     with wire(handler, pytest.fail) as client:
         result = client.call(ModelRequest("a", DOC, PHONE, json_mode=False, sanitize_pii=False))
     assert result.parsed is None and result.content == BODY and result.pii_redaction_count == 0
-    assert result.usage == ModelUsage(0, 0, 0, Decimal("0.0000"))
+    assert result.usage == ModelUsage(0, 0, 0, Decimal("0.0000"), usage_known=False)
     assert "response_format" not in requests[0] and "max_tokens" not in requests[0]
     assert requests[0]["messages"][1]["content"] == PHONE
     assert_private(caplog)
@@ -576,7 +578,7 @@ def test_fake_guardrails_and_shared_budget(caplog):
     assert seen[0].system_prompt == "系统 [PII:EMAIL]"
     assert seen[0].user_prompt == f"{DOC} [PII:PHONE]"
     assert result.parsed == Result(page=3) and result.pii_redaction_count == 2
-    assert result.usage == ModelUsage(100, 0, 100, Decimal("0.0001"))
+    assert result.usage == ModelUsage(100, 0, 100, Decimal("0.00005"))
     assert len(spans(caplog)) == 3
     assert all(s["name"] == "llm.call" and s["attributes"]["pii_redaction_count"] == 2
                for s in spans(caplog))
@@ -646,3 +648,31 @@ def test_cost_must_fit_numeric_12_4():
                              prompt_tokens=1_000_000)
     with pytest.raises(ModelOutputError):
         client.call(replace(REQUEST, response_model=None))
+
+
+def test_schema_failure_keeps_usage_and_cost():
+    usage = dict(prompt_tokens=1100, completion_tokens=54, total_tokens=1154,
+                 prompt_tokens_details=dict(cached_tokens=500), completion_tokens_details=dict(reasoning_tokens=24))
+    with wire(lambda req: response("{}", usage=usage), pytest.fail, llm_cached_input_price_cny_per_1m=1) as client:
+        with pytest.raises(ModelOutputError) as error:
+            client.call(REQUEST)
+    assert error.value.usage == ModelUsage(1100, 54, 1154, Decimal("0.002024"), 500, 24)
+    assert error.value.cost_cny == error.value.usage.cost_cny
+    other = ModelOutputError("other")
+    assert other.usage is None and other.cost_cny == 0
+
+
+@pytest.mark.parametrize("usage", [{}, False, *[dict(prompt_tokens=n, completion_tokens=0, total_tokens=40)
+                                              for n in ("40", 40.0, True, None, -1)]])
+def test_unknown_usage_is_not_known_zero(usage):
+    with wire(lambda req: response(usage=usage), pytest.fail) as client:
+        result = client.call(REQUEST).usage
+        assert result.usage_known is False
+        assert result.total_tokens == (40 if usage else 0)
+        assert result.cost_cny == 0
+
+
+def test_tiny_calls_accumulate_before_rounding():
+    client = FakeModelClient(settings(llm_input_price_cny_per_1m="1"), '{"page":7}', prompt_tokens=40)
+    amounts = [client.call(REQUEST).usage.cost_cny for _ in range(1000)]
+    assert sum(amounts) == Decimal("0.04")

@@ -1612,7 +1612,7 @@ def test_全书概览初审复核共享且只发送检索正文(settings):
                 'readable_scan_titles="2:营业执照有效期至二〇二八年，开标一览表;12:资质附件"/>')
     assert prompt.count("<bid_overview ") == 1
     assert prompt.startswith(f"{overview}\n<untrusted_bid_page ")
-    assert '<sent_scope sent_pages="3" sent_page_nos="2,10"/>\n<checkpoint ' in prompt
+    assert '<sent_scope sent_pages="3" sent_page_nos="2,10" candidate_pages="3" truncated="true"/>\n<checkpoint ' in prompt
     assert "未送入的扫描正文" not in prompt
     assert 'page="12"' not in prompt
 
@@ -1646,7 +1646,9 @@ def test_总开关紧邻概览且初审反方完全一致(settings, switches):
     assert [n.tag for n in nodes] == tags
     assert [p.get("page") for p in nodes.findall("untrusted_bid_page")] == ["2", "10", "1"]
     assert "sent_pages" not in nodes.find("bid_overview").attrib
-    assert nodes.find("sent_scope").attrib == {"sent_pages": "3", "sent_page_nos": "1,2,10"}
+    assert nodes.find("sent_scope").attrib == {
+        "sent_pages": "3", "sent_page_nos": "1,2,10", "candidate_pages": "3", "truncated": "false",
+    }
     if switches:
         assert nodes[0].get("allow_import") == "yes"
         assert nodes[0].get("evidence_summary") == switches["evidence_summary"]
@@ -1795,7 +1797,7 @@ def test_全书概览缺省使用本轮页数(settings):
     review_single_checkpoint(CP, [dict(PAGE, parse_route="native")], tenant_id="t",
                              model_client=FakeModelClient(settings, respond))
     request, = requests
-    assert '<sent_scope sent_pages="1" sent_page_nos="2"/>' in request.user_prompt
+    assert '<sent_scope sent_pages="1" sent_page_nos="2" candidate_pages="1" truncated="false"/>' in request.user_prompt
     assert ('<bid_overview total_pages="1" '
             'readable_scan_pages="none" unreadable_pages="none" readable_scan_titles="none"/>') in request.user_prompt
 
@@ -1864,7 +1866,7 @@ def test_Worker缓存全书概览并隔离不可读正文(settings):
                 'readable_scan_pages="2" unreadable_pages="3,8" '
                 'readable_scan_titles="2:营业执照有效期至二〇二八年，开标一览表"/>')
     assert all(overview in prompt and "模糊残文" not in prompt for prompt in prompts)
-    assert all('<sent_scope sent_pages="1" sent_page_nos="2"/>' in prompt for prompt in prompts)
+    assert all('<sent_scope sent_pages="1" sent_page_nos="2" candidate_pages="1" truncated="false"/>' in prompt for prompt in prompts)
 
 
 @pytest.mark.parametrize("number,words,exceed", [
@@ -2439,7 +2441,7 @@ def test_整书门槛及缓存隔离(settings):
     assert settings.stage3_full_bid_prefix_enabled and settings.stage3_batch_review_enabled
     assert (settings.stage3_full_bid_max_pages, settings.stage3_full_bid_max_chars) == (50, 38000)
     assert (settings.stage3_red_batch_size, settings.stage3_yellow_batch_size,
-            settings.stage3_low_risk_batch_size, settings.stage3_long_cluster_max_pages) == (5, 10, 16, 14)
+            settings.stage3_low_risk_batch_size, settings.stage3_long_cluster_max_pages) == (5, 6, 16, 14)
     empty = [dict(PAGE, extracted_text=text) for text in ("", " \n ", None)] + [dict(PAGE, parse_status="fast_fail")]
     assert not should_use_full_bid_prefix([]) and not should_use_full_bid_prefix(empty)
     pages = [dict(PAGE, page_no=i+1, extracted_text="文"*760) for i in range(50)]
@@ -2484,7 +2486,7 @@ def test_整书同档跨类别连续切批且长书仍按类别聚簇():
     assert batches == plan_checkpoint_batches(cps)
     assert [(b.tier, len(b.checkpoints)) for b in batches] == [
         ("red", 5), ("red", 5), ("red", 4), ("red", 4),
-        ("yellow", 10), ("yellow", 4), ("low_risk", 16), ("low_risk", 4),
+        ("yellow", 6), ("yellow", 4), ("yellow", 4), ("low_risk", 16), ("low_risk", 4),
     ]
     for tier in ("red", "yellow", "low_risk"):
         expected = [cp for cp in cps if checkpoint_tier(cp) == tier]

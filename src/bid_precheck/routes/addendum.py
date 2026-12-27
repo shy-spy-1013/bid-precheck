@@ -1,12 +1,14 @@
 """招标变更。解析只产生建议，逐项确认后才在一个事务中切换版本。"""
 
 import re
+from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Self
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from pydantic import AwareDatetime, TypeAdapter, ValidationError, model_validator
@@ -21,7 +23,7 @@ from .stage1 import JOB, SET, Input, Member, _cancel_job, _job, _project, _publi
 router = APIRouter(prefix="/api")
 KIND = "parse_addendum"
 PROPOSALS = """
-    SELECT a.id,a.project_id,a.base_checkpoint_set_id,a.addendum_batch_id,a.status,
+    SELECT a.id,a.project_id,a.base_checkpoint_set_id,a.base_lock_version,a.addendum_batch_id,a.status,
            a.created_at,a.confirmed_by,a.confirmed_at,b.addendum_seq,b.official_issued_date,
            s.version_no AS base_version_no,s.status AS base_status,
            COALESCE(jsonb_array_length(a.diff_items_json),0) AS diff_count {extra}
@@ -31,7 +33,7 @@ PROPOSALS = """
     WHERE a.tenant_id=%s AND a.project_id=%s """
 LIMITS = """SELECT lot_code,budget_amount,max_ceiling_price,min_abnormal_price,source_doc_id,source_page,unit_price_limits_json
             FROM app.tender_lot_limits WHERE tenant_id=%s AND checkpoint_set_id=%s ORDER BY lot_code"""
-POINTS = """SELECT lineage_id,code,category,severity,summary,status,source_refs_json,structured_spec_json
+POINTS = """SELECT lineage_id,code,version,content_hash,category,severity,summary,status,source_refs_json,structured_spec_json
             FROM app.checkpoints WHERE tenant_id=%s AND checkpoint_set_id=%s ORDER BY code"""
 FIX_REASON = "招标变更读取有误，请核对变更原文并修改后确认"
 PRICE_REASON = "分包限价已变更，请核对本条摘要中的金额数字"
@@ -298,11 +300,57 @@ def _revised_points(points, items, limits, changed):
     return list(by_lineage.values())
 
 
+class BaseConflict(Exception):
+    def __init__(self, conflicts):
+        self.conflicts = conflicts
+
+
+def _check_baseline(proposal, base, points, limits):
+    conflicts = []
+    version = proposal.get("base_lock_version")
+    if version is not None and version != base["lock_version"]:
+        conflicts.append(dict(item_id=str(proposal["base_checkpoint_set_id"]), kind="checkpoint_set",
+                              field="lock_version", expected=version, current=base["lock_version"]))
+    indexed = {str(cp["lineage_id"]): cp for cp in points}
+    for item in proposal["diff_items_json"]:
+        if item["kind"] == "checkpoint":
+            if item["action"] == "add":
+                continue
+            cp = indexed.get(item["lineage_id"])
+            keys = ["version", "content_hash", "summary"]
+            keys.extend(k for k in ("category", "severity") if "base_" + k in item)
+            expected = {k: item.get("base_" + k) for k in keys}
+            current = {k: cp[k] for k in keys} if cp else None
+            # 旧建议缺失原始版本时，不能用当前内容冒充生成建议时的基线。
+            if not cp or expected != current or cp["status"] == "deprecated":
+                conflicts.append(dict(item_id=item["item_id"], kind="checkpoint",
+                                      code=cp["code"] if cp else item.get("base_code"),
+                                      expected=expected, current=current))
+            continue
+        field = item["field"]
+        expected = item["old_value"]
+        if field == "bid_deadline":
+            deadline = proposal["current_bid_deadline"]
+            if (datetime.fromisoformat(expected) if expected else None) == deadline:
+                continue
+            current = deadline.isoformat() if deadline else None
+        elif field == "tender_switches":
+            current = {k: base["switches"].get(k, "unknown") for k in item["new_value"]}
+        else:
+            limit = limits.get(_normalized(item["new_value"]["lot_code"]))
+            current = lot_values(limit) if limit else None
+        if expected != current:
+            conflicts.append(dict(item_id=item["item_id"], kind="project_info", field=field,
+                                  expected=expected, current=current))
+    if conflicts:
+        raise BaseConflict(conflicts)
+
+
 def _new_set(conn, tenant, proposal, changes, switch_changes):
     pid, sid = proposal["project_id"], proposal["base_checkpoint_set_id"]
     args = tenant, sid
     base = conn.execute(
-        """SELECT s.quote_correction_rules_json,s.quote_requirement,
+        """SELECT s.lock_version,s.quote_correction_rules_json,s.quote_requirement,
                   COALESCE(NULLIF(s.tender_switches_json,'{}'),
                            CASE WHEN jsonb_typeof(p.outline_json->'tender_switches')='object'
                                 THEN p.outline_json->'tender_switches' END,'{}') AS switches
@@ -312,12 +360,14 @@ def _new_set(conn, tenant, proposal, changes, switch_changes):
     if not base:
         raise HTTPException(409, BASE_SUPERSEDED)
     limits = {_normalized(row["lot_code"]): row for row in conn.execute(LIMITS, args)}
+    points = conn.execute(POINTS, args).fetchall()
+    _check_baseline(proposal, base, points, limits)
     changed = {code for code, limit in changes.items()
                if any(limits.get(code, {}).get(k) != limit[k] for k in PRICES)}
     # 变更只覆盖整包金额和出处，分项单价始终取自原版本。
     for code, change in changes.items():
         limits[code] = dict(change, unit_price_limits_json=limits.get(code, {}).get("unit_price_limits_json", []))
-    points = _revised_points(conn.execute(POINTS, args).fetchall(), proposal["diff_items_json"], limits, changed)
+    points = _revised_points(points, proposal["diff_items_json"], limits, changed)
     conn.execute("UPDATE app.checkpoint_sets SET status='superseded' WHERE tenant_id=%s AND id=%s", args)
     new = conn.execute(
         f"""INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json,
@@ -352,7 +402,12 @@ def apply_proposal(proposal_id: UUID, body: Apply, request: Request, user: Membe
         pid = proposal["project_id"]
         items = proposal["diff_items_json"]
         deadline, changes, switch_changes = _decide(items, body.decisions)
-        new = _new_set(conn, tenant, proposal, changes, switch_changes)
+        try:
+            new = _new_set(conn, tenant, proposal, changes, switch_changes)
+        except BaseConflict as exc:
+            return JSONResponse(status_code=409, content={
+                "detail": "基础要点表已被修改，请刷新核对冲突后再采纳", "conflicts": exc.conflicts,
+            })
         if deadline:
             deadline = conn.execute(
                 "UPDATE app.projects SET bid_deadline=%s WHERE tenant_id=%s AND id=%s RETURNING bid_deadline",

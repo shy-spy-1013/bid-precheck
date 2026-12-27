@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from html import escape
 from typing import TYPE_CHECKING, Protocol, get_args
 from uuid import UUID
@@ -50,9 +50,12 @@ class ModelPermanentError(ModelError):
 
 
 class ModelOutputError(ModelError):
-    """截断或无法按约定解析的模型输出。只附计费金额，不携带响应正文。"""
+    """截断或无法按约定解析的模型输出。保留用量，不携带响应正文。"""
 
-    cost_cny = Decimal(0)
+    def __init__(self, *args, usage: ModelUsage | None = None):
+        super().__init__(*args)
+        self.usage = usage
+        self.cost_cny = usage.cost_cny if usage else Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ class ModelUsage:
     cost_cny: Decimal
     cached_tokens: int = 0
     reasoning_tokens: int = 0
+    usage_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -231,16 +235,19 @@ class _Completion:
     content: str | None = field(repr=False)
     model: str
     finish_reason: str | None
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-    reasoning_tokens: int = 0
-    cached_tokens: int = 0
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    reasoning_tokens: int | None = 0
+    cached_tokens: int | None = 0
 
     @property
     def billable_output_tokens(self) -> int:
         # 部分兼容接口只在总量中计入思考 Token，已包含在输出中的部分不能重复计费。
-        return max(self.completion_tokens, self.total_tokens - self.prompt_tokens)
+        completion = _token_count(self.completion_tokens)
+        if self.prompt_tokens is None or self.total_tokens is None:
+            return completion
+        return max(completion, self.total_tokens - self.prompt_tokens)
 
 
 def _token_count(value: object) -> int:
@@ -323,25 +330,24 @@ class _GuardedClient:
         raise NotImplementedError
 
     def _usage(self, result: _Completion) -> ModelUsage:
-        tokens = result.prompt_tokens, result.completion_tokens, result.total_tokens
-        if any(type(n) is not int or n < 0 for n in tokens):
+        counts = (result.prompt_tokens, result.completion_tokens, result.total_tokens,
+                  result.cached_tokens, result.reasoning_tokens)
+        if any(n is not None and (type(n) is not int or n < 0) for n in counts):
             raise ModelOutputError("模型用量无效")
-        cached = _token_count(result.cached_tokens)
-        reasoning = _token_count(result.reasoning_tokens) or (
-            result.billable_output_tokens - result.completion_tokens
-        )
+        prompt, completion, total, cached, reasoning = map(_token_count, counts)
+        reasoning = reasoning or (result.billable_output_tokens - completion)
         try:
             cached_price = self._settings.llm_cached_input_price_cny_per_1m
             # 观测保留上游计数，计费时命中数最多按实际输入量计算。
-            discounted = min(cached, result.prompt_tokens) if cached_price is not None else 0
+            discounted = min(cached, prompt) if cached_price is not None else 0
             cost = (
-                (result.prompt_tokens - discounted) * self._settings.llm_input_price_cny_per_1m
+                (prompt - discounted) * self._settings.llm_input_price_cny_per_1m
                 + discounted * (cached_price or 0)
                 + result.billable_output_tokens * self._settings.llm_output_price_cny_per_1m
             ) / 1_000_000
-            rounded = cost.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-            if rounded < 100_000_000:
-                return ModelUsage(*tokens, rounded, cached_tokens=cached, reasoning_tokens=reasoning)
+            # numeric(12,4) 落库时的溢出边界；此处保留所有小数位，批内先加总。
+            if cost < Decimal("99999999.99995"):
+                return ModelUsage(prompt, completion, total, cost, cached, reasoning, usage_known=None not in counts)
         except ArithmeticError:
             pass
         raise ModelOutputError("模型费用超出可记录范围")
@@ -381,12 +387,13 @@ class _GuardedClient:
         usage = self._usage(result)
         span.set(
             prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
-            total_tokens=usage.total_tokens, cost_cny=usage.cost_cny,
+            total_tokens=usage.total_tokens, cost_cny=usage.cost_cny, usage_known=usage.usage_known,
             cached_tokens=usage.cached_tokens, reasoning_tokens=usage.reasoning_tokens,
         )
         try:
             parsed = _parse(request, result, span)
         except ModelOutputError as exc:
+            exc.usage = usage
             exc.cost_cny = usage.cost_cny
             raise
         return ModelResponse(
@@ -452,17 +459,21 @@ class OpenAICompatibleModelClient(_GuardedClient):
             )
             reply = raw.parse()
             choice = reply.choices[0]
-            usage = getattr(reply, "usage", None)
-            # SDK 会把 true、数字字符串强转为整数，明细必须按原始 JSON 类型校验。
-            counts = raw.http_response.json().get("usage") or {}
+            # SDK 可能把布尔或数字字符串转成整数，必须以原始 JSON 为准。
+            raw_usage = raw.http_response.json().get("usage")
+            counts = raw_usage if isinstance(raw_usage, dict) else {}
             inputs = counts.get("prompt_tokens_details")
             outputs = counts.get("completion_tokens_details")
+
+            def count(source, name, default=None):
+                value = source.get(name, default) if isinstance(source, dict) else default
+                return value if type(value) is int and value >= 0 else None
+
             return _Completion(
-                choice.message.content, reply.model or self._settings.llm_model,
-                choice.finish_reason, usage.prompt_tokens if usage else 0,
-                usage.completion_tokens if usage else 0, usage.total_tokens if usage else 0,
-                reasoning_tokens=_token_count(outputs.get("reasoning_tokens")) if isinstance(outputs, dict) else 0,
-                cached_tokens=_token_count(inputs.get("cached_tokens")) if isinstance(inputs, dict) else 0,
+                choice.message.content, reply.model or self._settings.llm_model, choice.finish_reason,
+                count(counts, "prompt_tokens"), count(counts, "completion_tokens"), count(counts, "total_tokens"),
+                reasoning_tokens=count(outputs, "reasoning_tokens", 0),
+                cached_tokens=count(inputs, "cached_tokens", 0),
             )
         except openai.APIConnectionError:
             error = ModelTransientError("模型服务连接失败或超时")

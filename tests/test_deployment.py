@@ -117,3 +117,54 @@ def test_默认槽位解析与模型处理器隔离(settings, monkeypatch, env, 
         for handler in (slot.handlers.check_checkpoint, slot.handlers.check_quotes):
             with pytest.raises(worker.JobPermanentError, match="系统尚未配置合规核查模型，请联系管理员"):
                 handler(None)
+
+
+def test_worker_environment_whitelist():
+    import yaml
+    from bid_precheck.config import REPO_ROOT
+
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    services = compose["services"]
+    assert all("env_file" not in service for service in services.values())
+    env = services["worker"]["environment"]
+    excluded = {
+        # Web 身份、认证、上传与浏览器签名
+        "DEV_IDENTITY_SWITCH", "DEV_IDENTITIES_FILE", "SESSION_COOKIE_SECURE", "SESSION_TTL_SECONDS",
+        "AUTH_MAX_FAILED_ATTEMPTS", "AUTH_LOCKOUT_MINUTES", "APP_WEB_PASSWORD", "DB_POOL_MIN",
+        "DB_POOL_MAX", "S3_PUBLIC_ENDPOINT", "PRESIGN_EXPIRES_SECONDS", "UPLOAD_MAX_BYTES",
+        # 内网固定 db:5432/bid_precheck 和 S3_ENDPOINT，宿主机映射端口不适用
+        "DB_NAME", "DB_PORT", "S3_HOST", "S3_PORT",
+    }
+    for name in ("APP_WEB_PASSWORD", "POSTGRES_PASSWORD", "APP_OWNER_PASSWORD", "PURGE_CATALOG_DSN"):
+        assert name not in str(env)
+    assert set(env) == {name.upper() for name in Settings.model_fields} - excluded
+    assert env["DB_HOST"] == "db" and env["S3_ENDPOINT"] == "http://s3:8333"
+    assert env["PDF_CACHE_DIR"] == "/var/cache/bid-precheck"
+    for name in env.keys() - {"APP_ENV", "DB_HOST", "S3_ENDPOINT", "S3_ACCESS_KEY", "S3_SECRET_KEY",
+                              "S3_BUCKET", "APP_WORKER_PASSWORD", "PDF_CACHE_DIR"}:
+        assert env[name] is None, name
+
+
+def test_worker_fingerprint_is_effective_and_redacted(settings):
+    import hashlib
+    import json
+
+    config = settings().model_copy(update=dict(llm_reasoning_effort="low", worker_concurrency=12))
+    result = config.worker_config_fingerprint()
+    safe = result["config"]
+    assert safe["stage3_quote_reasoning_effort"] == "low" and safe["stage3_yellow_batch_size"] == 6
+    assert safe["worker_pool_max"] == 14
+    assert result["sha256"] == hashlib.sha256(json.dumps(safe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+    secrets = {name: "postgres://private:secret@host" for name in Settings.model_fields
+               if name.endswith(("_key", "_password", "_url", "_endpoint"))}
+    assert config.model_copy(update=secrets).worker_config_fingerprint() == result
+    assert not set(safe) & secrets.keys()
+    assert config.model_copy(update={"stage3_vector_rrf_weight": 0}).worker_config_fingerprint()["sha256"] != result["sha256"]
+
+
+@pytest.mark.parametrize("env,secure,warn", [("prod", False, True), ("prod", True, False), ("dev", False, False)])
+def test_cookie_startup_warning(settings, caplog, env, secure, warn):
+    from bid_precheck.app import check_startup_safety
+
+    check_startup_safety(settings().model_copy(update=dict(app_env=env, session_cookie_secure=secure)))
+    assert ("SESSION_COOKIE_SECURE=true" in caplog.text) == warn

@@ -93,6 +93,25 @@ function describe(value, field) {
     ? " · 分包 " + esc(value.lot_code) : ""}\n${esc(value.summary)}`;
 }
 
+function conflictCard({ kind, code, field, expected, current }) {
+  const labels = { lock_version: "要点表修订号", bid_deadline: "截标时间（北京时间）",
+    lot_limits: "分包预算与限价", tender_switches: "项目约定" };
+  function show(value) {
+    if (kind === "checkpoint_set") return esc(value);
+    if (field === "tender_switches" && value?.evidence_summary) {
+      return describe(value, field) + "\n依据：" + esc(value.evidence_summary);
+    }
+    if (kind !== "checkpoint") return describe(value, field);
+    if (!value) return "已删除";
+    if (value.version == null) return "原版本未记录";
+    const text = value.category ? describe(value) : esc(value.summary);
+    return `第 ${esc(value.version)} 版 · ${text}`;
+  }
+  return `<p><b>${esc(code || labels[field] || "要点")}</b></p>
+    <div class="diff-compare"><div>解析时<p>${show(expected)}</p></div>
+      <div>当前<p>${show(current)}</p></div></div>`;
+}
+
 function sources(item) {
   return item.source_refs || [{ doc_id: item.source_doc_id, page: item.source_page, quote: item.quote }];
 }
@@ -127,6 +146,7 @@ function mountComparison(host, detail, signal, save) {
   });
   host.innerHTML = `<div class="split-layout"><section class="panel diff-list">
     <h2>${title(detail)}</h2><p class="sub">对照第 ${esc(detail.base_version_no)} 版要点表</p>
+    <div id="changeConflicts" class="warn-box" role="alert" hidden></div>
     ${stale ? '<div class="warn-box">要点表已更新。请驳回此次建议，再重新解析。</div>' : ""}
     ${items.length ? sections.join("") : "<p>本份招标变更未识别出要点或项目信息变更</p>"}
     <div class="diff-footer stage-actions"><b id="processed" aria-live="polite"></b>
@@ -272,6 +292,14 @@ export async function renderAddendumPage(root, projectId, ctx, signal = currentP
       else await load(result?.status === "queued" ? result : null);
     } catch (err) {
       if (!live(ticket)) return;
+      if (err.status === 409 && err.conflicts?.length) {
+        const box = root.querySelector("#comparison").querySelector("#changeConflicts");
+        box.innerHTML = `<b>${esc(err.detail)}</b>${err.conflicts.map(conflictCard).join("")}
+          <p>已保留你的选择和手填内容。核对后请驳回旧建议，重新解析。</p>`;
+        box.hidden = false;
+        box.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
       toast(err.detail || "操作未完成，请重试");
       if (reloadOnError) await load();
     } finally {

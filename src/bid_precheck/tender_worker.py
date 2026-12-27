@@ -3,7 +3,7 @@
 import logging
 import threading
 from contextlib import contextmanager
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
 from psycopg.errors import UniqueViolation
@@ -43,6 +43,7 @@ class TenderExecution:
         self.stopped = threading.Event()
         self.finished = threading.Event()
         self.page = None
+        self._exact_cost = self._recorded_cost = Decimal(0)
 
     def should_stop(self):
         return self.stopped.is_set()
@@ -89,9 +90,10 @@ class TenderExecution:
                     )
                     if change:
                         sid = base.pop("id")
+                        lock_version = base.pop("base_lock_version")
                         result = extract_addendum_diff(pages, **base, **options)
                         try:
-                            self._publish_addendum(sid, result)
+                            self._publish_addendum(sid, lock_version, result)
                         except UniqueViolation:
                             self._fail(PROPOSAL_EXISTS)
                     else:
@@ -193,16 +195,20 @@ class TenderExecution:
 
     def _charge(self, amount: Decimal):
         # 模型返回时可能刚有人申请取消。先记已产生的费用，再停止下一次调用。
+        # 同一领取的计费回调串行执行。只写累计费用舍入后的增量，避免逐笔抹零。
+        exact = self._exact_cost + amount
+        rounded = exact.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
         with self.db.tenant_tx(self.tenant_id) as conn:
             row = self._owned(conn)
             if not row:
                 raise ExtractionStopped
             conn.execute(
                 "UPDATE app.tender_jobs SET cost_cny=cost_cny+%s WHERE tenant_id=%s AND id=%s",
-                (amount, self.tenant_id, self.job_id),
+                (rounded - self._recorded_cost, self.tenant_id, self.job_id),
             )
             if row["cancel_requested_at"]:
                 self.stopped.set()
+        self._exact_cost, self._recorded_cost = exact, rounded
 
     def _pages(self):
         with self._active_tx() as conn:
@@ -345,7 +351,7 @@ class TenderExecution:
     def _base(self):
         with self._active_tx() as conn:
             base = conn.execute(
-                """SELECT s.id,p.bid_deadline AS current_bid_deadline,
+                """SELECT s.id,s.lock_version AS base_lock_version,p.bid_deadline AS current_bid_deadline,
                           COALESCE(NULLIF(s.tender_switches_json,'{}'),
                                    CASE WHEN jsonb_typeof(p.outline_json->'tender_switches')='object'
                                         THEN p.outline_json->'tender_switches' END,'{}')
@@ -360,7 +366,7 @@ class TenderExecution:
                 return None, PROPOSAL_EXISTS
             args = self.tenant_id, base["id"]
             base["base_checkpoints"] = conn.execute(
-                """SELECT lineage_id,code,category,severity,summary,source_refs_json FROM app.checkpoints
+                """SELECT lineage_id,code,category,severity,summary,version,content_hash,source_refs_json FROM app.checkpoints
                    WHERE tenant_id=%s AND checkpoint_set_id=%s AND status<>'deprecated' ORDER BY code""", args,
             ).fetchall()
             base["base_lot_limits"] = conn.execute(
@@ -369,7 +375,7 @@ class TenderExecution:
             ).fetchall()
             return base, None
 
-    def _publish_addendum(self, sid, result):
+    def _publish_addendum(self, sid, lock_version, result):
         tenant, project = self.tenant_id, self.job["project_id"]
         with self.db.tenant_tx(tenant) as conn:
             active = self._project_ok(conn, publish=True)
@@ -397,9 +403,9 @@ class TenderExecution:
                 return
             proposal = conn.execute(
                 """INSERT INTO app.addendum_proposals
-                   (tenant_id,project_id,base_checkpoint_set_id,addendum_batch_id,status)
-                   VALUES (%s,%s,%s,%s,'parsing') RETURNING id""",
-                (tenant, project, sid, self.job["batch_id"]),
+                   (tenant_id,project_id,base_checkpoint_set_id,base_lock_version,addendum_batch_id,status)
+                   VALUES (%s,%s,%s,%s,%s,'parsing') RETURNING id""",
+                (tenant, project, sid, lock_version, self.job["batch_id"]),
             ).fetchone()["id"]
             conn.execute(
                 """UPDATE app.addendum_proposals SET status='pending_confirm', diff_items_json=%s

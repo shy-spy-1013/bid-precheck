@@ -679,8 +679,12 @@ def _review_prefix(pages, all_pages, unreadable_pages, tender_switches):
     ordered = sorted(pages, key=_page_key)
     context.append(_overview(ordered, all_pages, unreadable_pages, include_sent=False))
     context.extend(map(wrap_bid_page, ordered))
-    context.append(f"<sent_scope {_sent_attrs(ordered)}/>")
-    return "\n".join(context), switches, {_page_key(p): p for p in ordered}
+    by_key = {_page_key(p): p for p in ordered}
+    # 按文件和物理页去重；未读出文字的页不计入可送审范围。
+    candidates = len(by_key) if all_pages is None else len({_page_key(p) for p in _readable_pages(all_pages)})
+    truncated = "true" if len(by_key) < candidates else "false"
+    context.append(f'<sent_scope {_sent_attrs(ordered)} candidate_pages="{candidates}" truncated="{truncated}"/>')
+    return "\n".join(context), switches, by_key
 
 
 def _requirement(cp):

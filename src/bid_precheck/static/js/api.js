@@ -82,7 +82,9 @@ async function apiFetch(method, path, body, signal = currentPageSignal(), fileFo
       onSessionExpired?.();
       signal.throwIfAborted();
     }
-    throw new ApiError(res.status, extractErrorDetail(payload, res.status, traceId), traceId);
+    const error = new ApiError(res.status, extractErrorDetail(payload, res.status, traceId), traceId);
+    if (res.status === 409 && Array.isArray(payload?.conflicts)) error.conflicts = payload.conflicts;
+    throw error;
   }
   return payload;
 }

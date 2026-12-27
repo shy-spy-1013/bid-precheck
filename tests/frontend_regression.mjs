@@ -592,7 +592,7 @@ function changeRoot() {
   root.querySelector("#changeUpload").querySelector =
     scope(["#changeNumber", "#issuedDate", "#changeFiles", '[role="alert"]']).querySelector;
   root.querySelector("#comparison").querySelector =
-    scope([".source-panel", "#applyChange", "#rejectChange", "#processed"]).querySelector;
+    scope([".source-panel", "#changeConflicts", "#applyChange", "#rejectChange", "#processed"]).querySelector;
   return root;
 }
 const file = { id: "b", batch_type: "addendum", status: "sealed", addendum_seq: 1, official_issued_date: "2027-01-01" };
@@ -1667,4 +1667,41 @@ test("项目约定变更显示新旧值，读取有误时必须手填后才能�
   await apply.events.click();
   assert.deepEqual(sent.decisions, [{ item_id: "switch", decision: "parse_error",
     corrected_tender_switches: { allow_consortium: "unknown" } }]);
+});
+
+test("旧建议冲突显示两边内容，保留手填、选择和当前页面", async () => {
+  const root = changeRoot(), host = root.querySelector("#comparison");
+  const when = decisionRow("d", { deadline: "" });
+  host.querySelectorAll = () => [when];
+  const read = changeApi(() => [], [{ ...pendingChange, diff_items_json: [
+    { item_id: "d", kind: "project_info", field: "bid_deadline", new_value: { raw_text: "待定" } },
+  ] }]);
+  const submitted = [], hash = location.hash;
+  globalThis.fetch = async (url, opts) => {
+    if (!url.endsWith("/apply")) return read(url);
+    submitted.push(JSON.parse(opts.body));
+    return new Response(JSON.stringify({ detail: "基础要点表已被修改，请刷新核对冲突后再采纳", conflicts: [
+      { kind: "checkpoint", code: "CP-001", expected: { version: 1, summary: "原文" },
+        current: { version: 2, summary: "<新要求>" } },
+      { kind: "checkpoint", code: "CP-002", expected: { version: 1, severity: "yellow", category: "技术要求", summary: "要求" },
+        current: { version: 2, severity: "red", category: "技术要求", summary: "要求" } },
+      { kind: "project_info", field: "bid_deadline", expected: null, current: "2028-02-28T08:00:00+08:00" },
+    ] }), { status: 409 });
+  };
+  await renderAddendumPage(root, "a", {}, beginPage());
+  when.choose("parse_error");
+  when.fill("deadline", "2028-02-29T09:00");
+  const apply = host.querySelector("#applyChange");
+  await apply.events.click();
+  const box = host.querySelector("#changeConflicts");
+  assert.equal(box.hidden, false);
+  assert.match(box.innerHTML, /CP-001[\s\S]*解析时[\s\S]*原文[\s\S]*当前[\s\S]*&lt;新要求&gt;[\s\S]*截标时间[\s\S]*未填写[\s\S]*2028/);
+  assert.match(box.innerHTML, /CP-002[\s\S]*扣分提醒[\s\S]*废标红线/);
+  assert.equal(location.hash, hash);
+  assert.equal(root.inert, false);
+  assert.equal(apply.disabled, false);
+  await apply.events.click();
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(submitted[0], submitted[1]);
+  assert.equal(submitted[1].decisions[0].corrected_bid_deadline, "2028-02-29T09:00:00+08:00");
 });

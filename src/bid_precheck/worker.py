@@ -1297,7 +1297,7 @@ class ReviewWorker:
 
 
 def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_client=None,
-                         embedding_client=None) -> JobHandlers:
+                         embedding_client=None, max_cached_runs: int = 256) -> JobHandlers:
     from .bm25_retrieval import BM25BidIndex, chunk_bid_pages_contextual
     from .pdf_parser import make_native_parse_handler
     from .quote_engine import extract_and_evaluate_quotes
@@ -1314,6 +1314,8 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
     parse = make_native_parse_handler(storage, cache, settings, vlm_client=vlm_client)
 
     # 解析完成前无法按可读字数判断路由。启用整书时先写文字，长书再补向量。
+    if settings.stage3_vector_rrf_weight == 0:
+        embedding_client = None
     early_embedding = None if settings.stage3_full_bid_prefix_enabled else embedding_client
 
     def prepare_chunks(ctx, text, client):
@@ -1364,7 +1366,8 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
     ready = threading.Condition()
     runs = OrderedDict()
     building = set()
-    scanned = set()
+    if max_cached_runs < 1:
+        raise ValueError("max_cached_runs 必须为正")
 
     def check_stop(ctx):
         if ctx.should_stop():
@@ -1426,22 +1429,10 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                               vector_weight=settings.stage3_vector_rrf_weight)
         return [run.by_page[k] for k in keys if k in run.by_page][:settings.stage3_retrieval_top_k]
 
-    def load_run(ctx, key):
-        with ready:
-            scan = settings.stage3_llm_segment_scan_enabled and key not in scanned
-            # LRU 淘汰后只保留未结束轮次的扫描标记，避免重复付费。
-            expired_candidates = [k for k in scanned if k[0] == ctx.tenant_id and k not in runs
-                                  and k not in building]
+    def load_run(ctx):
+        # 扫描完成状态仅由完整的 RunReview 表示。构建中止或淘汰后必须重新扫描。
+        scan = settings.stage3_llm_segment_scan_enabled
         with db.tenant_tx(ctx.tenant_id) as conn:
-            if expired_candidates:
-                ended = conn.execute(
-                    """SELECT id FROM app.review_runs WHERE tenant_id=%s AND id=ANY(%s)
-                         AND status IN ('completed','cancelled','failed')""",
-                    (ctx.tenant_id, [k[2] for k in expired_candidates]),
-                ).fetchall()
-                ended_ids = {row["id"] for row in ended}
-                with ready:
-                    scanned.difference_update(k for k in expired_candidates if k[2] in ended_ids)
             page_rows = conn.execute(
                 """SELECT p.document_id,p.page_no,p.extracted_text,p.page_content_sha256,
                           p.parse_route,p.bbox_index_json,p.parse_status
@@ -1523,8 +1514,6 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
 
         if pages and scan and checkpoints:
             check_stop(ctx)
-            with ready:
-                scanned.add(key)
             try:
                 run.hits = scan_bid_segments(
                     pages, checkpoints, tenant_id=ctx.tenant_id, model_client=model_client,
@@ -1554,6 +1543,28 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
 
     active = {}
 
+    def prune_finished():
+        # 小缓存无需逐次查库。按租户分批核对，慢查询期间允许其他任务取用缓存。
+        with ready:
+            if len(runs) < min(16, max_cached_runs):
+                return
+            candidates = {}
+            for key in runs:
+                if key not in active:
+                    candidates.setdefault(key[0], []).append(key)
+        for tenant, keys in candidates.items():
+            with db.tenant_tx(tenant) as conn:
+                ended = conn.execute(
+                    """SELECT id FROM app.review_runs WHERE tenant_id=%s AND id=ANY(%s)
+                         AND status IN ('completed','cancelled','failed')""",
+                    (tenant, [k[2] for k in keys]),
+                ).fetchall()
+            ended_ids = {row["id"] for row in ended}
+            with ready:
+                for key in keys:
+                    if key[2] in ended_ids and key not in active:
+                        runs.pop(key, None)
+
     @contextmanager
     def use_run(ctx):
         key = (ctx.tenant_id, ctx.project_id, ctx.run_id, ctx.bid_batch_id, ctx.checkpoint_set_id)
@@ -1568,7 +1579,7 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                     del active[key]
                 # 不淘汰正在调用或有兄弟任务等待的轮次。
                 for candidate in list(runs):
-                    if len(runs) <= 16:
+                    if len(runs) <= max_cached_runs:
                         break
                     if candidate not in active:
                         del runs[candidate]
@@ -1584,7 +1595,8 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                 return runs[key]
             building.add(key)
         try:
-            result = load_run(ctx, key)
+            prune_finished()
+            result = load_run(ctx)
             with ready:
                 runs[key] = result
             return result
@@ -1595,13 +1607,13 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
 
     def single_flight(ctx, run, options):
         cp_id = str(ctx.checkpoint["id"])
-        batch = run.batches[cp_id]
         effort = options["reasoning_effort"]
         with ready:
             while True:
                 check_stop(ctx)
                 if cp_id in run.results:
                     return run.results[cp_id]
+                batch = run.batches[cp_id]
                 if batch.batch_id not in run.in_flight and effort not in run.warming:
                     run.in_flight.add(batch.batch_id)
                     if run.full_bid and effort not in run.warmed:
@@ -1624,6 +1636,11 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                          for cp in batch.checkpoints}
             with ready:
                 run.results.update(completed)
+                for key in completed:
+                    del run.batches[key]
+                if not run.batches:
+                    # 全轮批审已完成，兄弟任务只取轻量结果，不再需要全书及页坐标索引。
+                    run.pages = []
                 run.warmed.add(effort)
             return replace(completed[cp_id], cost_cny=result.cost_cny)
         finally:
@@ -1768,7 +1785,7 @@ def run_worker_pool(
                     vlm_client = OpenAICompatibleModelClient(settings.model_copy(update={
                         "llm_base_url": base, "llm_api_key": key, "llm_model": model,
                     }))
-                if (settings.embedding_api_key or "").strip():
+                if settings.stage3_vector_rrf_weight > 0 and (settings.embedding_api_key or "").strip():
                     embedding_client = OpenAICompatibleEmbeddingClient(settings)
                 handlers = make_stage3_handlers(
                     db, storage, cache, settings, model_client=model_client,
@@ -1834,6 +1851,7 @@ def main() -> None:
     setup_trace_logging()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = Settings()
+    logger.info("Worker 有效配置与指纹 %s", settings.worker_config_fingerprint())
     stop_event = threading.Event()
 
     def _stop(_signum, _frame) -> None:

@@ -549,3 +549,136 @@ def test_集成_报价乐观锁和多次项目约定变更保留历史(client, s
         history["/api/checkpoint-sets/" + version["id"]] = expected
     for path, expected in history.items():
         assert client.get(path).json()["tender_switches_json"]["allow_import"] == expected
+
+
+def test_集成_双人补改与独立变更保留新编辑(client, stage_db, data):
+    base, url, _ = locked(client, stage_db)
+    member = dict(user_id=data["ids"]["ua_tech"], role="tech")
+    assert client.post(base + "/members", json=member).status_code == 201
+    draft = "/api/checkpoint-sets/" + client.post(url + "/copy-draft").json()["id"]
+    old = client.get(draft).json()
+    a, b = old["checkpoints"][1:3]
+    body, doc = seal(client, base)
+    items = [point(action, cp["lineage_id"], doc) for action, cp in [("modify", a), ("deprecate", b)]]
+    _, proposal, detail = parse(client, stage_db, base, body, items)
+    assert detail["base_lock_version"] == old["lock_version"]
+    for item, cp in zip(detail["diff_items_json"], (a, b), strict=True):
+        for key in ("version", "content_hash", "summary"):
+            assert item["base_" + key] == cp[key]
+    decisions = dict(decisions=[dict(item_id=i["item_id"], decision="accept") for i in detail["diff_items_json"]])
+    login(client, "a_tech")
+    for cp in (a, b):
+        saved = client.patch("/api/checkpoints/" + cp["id"], json=dict(
+            expected_version=cp["version"], summary="补改" + cp["summary"]))
+        assert saved.status_code == 200, saved.text
+    edited = client.get(draft).json()
+    login(client, "a_biz")
+    for _ in range(2):
+        response = client.post(proposal + "/apply", json=decisions)
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == "基础要点表已被修改，请刷新核对冲突后再采纳"
+        lock, *points = response.json()["conflicts"]
+        assert lock["expected"] == old["lock_version"] and lock["current"] == edited["lock_version"]
+        for conflict, cp, item in zip(points, (a, b), detail["diff_items_json"], strict=True):
+            assert conflict["code"] == cp["code"] and conflict["item_id"] == item["item_id"]
+            assert conflict["expected"]["summary"] == cp["summary"]
+            assert conflict["current"]["summary"] == "补改" + cp["summary"]
+        assert client.get(draft).json() == edited
+        assert client.get(proposal).json()["status"] == "pending_confirm"
+    assert client.post(proposal + "/reject").status_code == 200
+    _, fresh, new = parse(client, stage_db, base, body, items[:1])
+    valid = dict(decisions=[dict(item_id=new["diff_items_json"][0]["item_id"], decision="accept")])
+    applied = client.post(fresh + "/apply", json=valid)
+    assert applied.status_code == 200, applied.text
+    assert client.post(fresh + "/apply", json=valid).status_code == 409
+    rows = client.get("/api/checkpoint-sets/" + applied.json()["checkpoint_set"]["id"]).json()["checkpoints"]
+    assert rows[1]["summary"] == items[0]["summary"] and rows[2]["summary"] == "补改" + b["summary"]
+
+
+def test_集成_仅截标时间改变也拒绝覆盖(client, stage_db):
+    base, url, old = locked(client, stage_db)
+    body, doc = seal(client, base)
+    _, proposal, detail = parse(client, stage_db, base, body, [info(doc)])
+    later = TIME.replace(day=18)
+    assert client.post(base + "/bid-deadline/confirm", json=dict(bid_deadline=later.isoformat())).status_code == 200
+    choice = dict(item_id=detail["diff_items_json"][0]["item_id"], decision="accept")
+    response = client.post(proposal + "/apply", json=dict(decisions=[choice]))
+    assert response.status_code == 409
+    conflict, = response.json()["conflicts"]
+    assert conflict["field"] == "bid_deadline" and datetime.fromisoformat(conflict["expected"]) == TIME
+    assert datetime.fromisoformat(conflict["current"]) == datetime.fromisoformat(client.get(base).json()["bid_deadline"]) == later
+    assert client.get(url).json() == old
+
+
+def test_集成_两个独立提案先采纳一个后另一个不能覆盖(client, stage_db):
+    base, url, old = locked(client, stage_db)
+    pending = []
+    for seq in (1, 2):
+        body, doc = seal(client, base, seq)
+        item = point("modify", old["checkpoints"][seq]["lineage_id"], doc)
+        _, proposal, detail = parse(client, stage_db, base, body, [item])
+        pending.append((proposal + "/apply", dict(decisions=[
+            dict(item_id=detail["diff_items_json"][0]["item_id"], decision="accept")])))
+    first, second = pending
+    result = client.post(first[0], json=first[1])
+    assert result.status_code == 200
+    current = "/api/checkpoint-sets/" + result.json()["checkpoint_set"]["id"]
+    saved = client.get(current).json()
+    assert client.post(second[0], json=second[1]).status_code == 409
+    assert client.get(current).json() == saved
+    assert saved["checkpoints"][1]["summary"] == "调整后的要求"
+    assert saved["checkpoints"][2]["summary"] == old["checkpoints"][2]["summary"]
+
+
+@pytest.mark.parametrize("changed", ["version", "content_hash", "tender_switches", "lot_limits", "lock_version"])
+def test_各项基线独立校验(changed):
+    from bid_precheck.routes.addendum import BaseConflict, _check_baseline
+
+    cp = dict(BASE, version=3, content_hash="a"*64)
+    items = run([point(), dict(info(allow_import="no"), field="tender_switches"),
+                 info(lot_code="A", max_ceiling_price_yuan=123456)], base=[cp]).diff_items
+    proposal = dict(base_checkpoint_set_id=uuid4(), base_lock_version=5, diff_items_json=items)
+    base = dict(lock_version=5, switches={})
+    limits = {"A": dict(LIMIT)}
+    _check_baseline(proposal, base, [cp], limits)
+    if changed == "lock_version":
+        base["lock_version"] += 1
+    elif changed == "lot_limits":
+        limits["A"]["max_ceiling_price"] += 1
+    elif changed == "tender_switches":
+        base["switches"]["allow_import"] = "yes"
+    else:
+        cp[changed] = 4 if changed == "version" else "b"*64
+    with pytest.raises(BaseConflict) as error:
+        _check_baseline(proposal, base, [cp], limits)
+    conflict, = error.value.conflicts
+    assert conflict["expected"] != conflict["current"]
+    if changed in ("version", "content_hash"):
+        assert conflict["current"][changed] == cp[changed]
+    else:
+        assert conflict["field"] == changed
+
+
+def test_集成_模型返回前的编辑不能被当作建议基线(client, stage_db):
+    base, url, _ = locked(client, stage_db)
+    draft = "/api/checkpoint-sets/" + client.post(url + "/copy-draft").json()["id"]
+    old = client.get(draft).json()
+    cp = old["checkpoints"][1]
+    body, doc = seal(client, base)
+    queued = client.post(base + "/addendum-proposals", json=body).json()
+
+    def change_during_extraction(_):
+        edited = client.patch("/api/checkpoints/" + cp["id"], json=dict(
+            expected_version=cp["version"], summary="解析期间的新要求"))
+        assert edited.status_code == 200
+        return json.dumps(dict(diff_items=[point("modify", cp["lineage_id"], doc)]))
+
+    assert ReviewWorker(stage_db, tender_model_client=fake(change_during_extraction)).run_once()
+    job = client.get("/api/addendum-jobs/" + queued["id"]).json()
+    proposal = "/api/addendum-proposals/" + job["result_proposal_id"]
+    detail = client.get(proposal).json()
+    item, = detail["diff_items_json"]
+    assert detail["base_lock_version"] == old["lock_version"] and item["base_summary"] == cp["summary"]
+    result = client.post(proposal + "/apply", json={"decisions": [dict(item_id=item["item_id"], decision="accept")]})
+    assert result.status_code == 409
+    assert client.get(draft).json()["checkpoints"][1]["summary"] == "解析期间的新要求"
