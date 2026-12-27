@@ -904,3 +904,7 @@ def test_集成_整组处理校验版本归属及逐条审计(client, superuser,
     purged = client.get(run.url + "/results").json()
     assert purged["grouping_summary"]["merged_group_count"] == 0
     assert "营业执照" not in str(purged["finding_groups"]) and "判定理由" not in str(purged["finding_groups"])
+    assert ReviewWorker(
+        worker_db, storage=client.app.state.storage, retry_base_delay=3600, retry_max_delay=3600
+    ).run_once()
+    assert client.get(p.base).json()["purge_status"] == "completed"
