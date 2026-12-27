@@ -30,6 +30,7 @@ from .stage1_prompts import (
     AddendumExtractionOutput, CheckpointDraft, DeadlineDraft, LotLimitDraft,
     RescueExtractionOutput, SegmentExtractionOutput, SourceRefDraft, segment_doc_ids,
 )
+from .tender_sections import PageSection, infer_page_sections
 
 _CHAPTER = re.compile(r"^\s*第\s*[一二三四五六七八九十百〇零\d]+\s*(?:章|部分)", re.M)
 _SYMBOL = re.compile("[★▲]")
@@ -145,10 +146,11 @@ class _TenderPrompt:
     doc_ids: dict[str, UUID]
 
 
-def _wrap(p: TenderPageInput, alias: str | None = None) -> str:
-    return wrap_untrusted_document(
-        p.text, tag="untrusted_tender_page", attrs={"doc_id": alias or str(p.doc_id), "page": p.page_no}
-    )
+def _wrap(p: TenderPageInput, alias: str | None = None, section: PageSection | None = None) -> str:
+    attrs = {"doc_id": alias or str(p.doc_id), "page": p.page_no}
+    if section and (section.section_path or section.section_authority != "unknown"):
+        attrs.update(section=section.section_path, authority=section.section_authority)
+    return wrap_untrusted_document(p.text, tag="untrusted_tender_page", attrs=attrs)
 
 
 def _switches_prompt(pages: Iterable[TenderPageInput]) -> str:
@@ -302,7 +304,22 @@ def _merge_checkpoint(previous: CheckpointDraft, cp: CheckpointDraft) -> None:
                       or max(previous.scope, cp.scope, key=_SCOPE_RANK.get))
 
 
+_ENTERPRISES = ("监狱企业", "残疾人", "中小企业")
+
+
+def _enterprises(cp: CheckpointDraft) -> frozenset[str]:
+    text = _normalized(f"{cp.summary} {cp.requirement or ''}").replace("小微企业", "中小企业")
+    return frozenset(word for word in _ENTERPRISES if word in text)
+
+
 def _merge_near_duplicates(checkpoints: dict[tuple, CheckpointDraft]) -> None:
+    # 仅混排的企业证明需要提前隔离主体，否则不同企业可能先被同类模板吞并。
+    categories = defaultdict(set)
+    for cp in checkpoints.values():
+        if cp.summary != REMINDER and _enterprises(cp):
+            first = cp.source_refs[0]
+            categories[first.doc_id, first.page, cp.lot_code].add(cp.category)
+
     # 只有同页非星号条款允许在一侧无数字时补充数值。星号按文档和页码隔离。
     groups = defaultdict(list)
     for key, cp in list(checkpoints.items()):
@@ -314,7 +331,8 @@ def _merge_near_duplicates(checkpoints: dict[tuple, CheckpointDraft]) -> None:
         first = cp.source_refs[0]
         page = (first.doc_id, first.page)
         numbers = tuple(sorted(re.findall(r"\d+(?:\.\d+)?%?", _normalized(cp.summary))))
-        candidates = groups[cp.lot_code, cp.category, page if cp.is_star_clause else None]
+        entities = _enterprises(cp) if len(categories.get((*page, cp.lot_code), ())) > 1 else None
+        candidates = groups[cp.lot_code, cp.category, page if cp.is_star_clause else None, entities]
         for i, (previous, previous_text, prev_page, prev_numbers) in enumerate(candidates):
             same_page = page == prev_page
             relaxed = same_page and not cp.is_star_clause
@@ -325,8 +343,10 @@ def _merge_near_duplicates(checkpoints: dict[tuple, CheckpointDraft]) -> None:
                 continue
             threshold = 0.72 if relaxed else 0.78
             containment_min = 16 if cp.is_star_clause else 12
-            if ((same_page and len(short) >= containment_min and short in long)
-                    or SequenceMatcher(None, previous_text, text, autojunk=False).ratio() >= threshold):
+            contained = same_page and len(short) >= containment_min and short in long
+            if contained or SequenceMatcher(None, previous_text, text, autojunk=False).ratio() >= threshold:
+                if same_page and not _compatible_content(previous, cp, completion=contained and short != long):
+                    continue
                 _merge_checkpoint(previous, cp)
                 if len(cp.summary) > len(previous.summary):
                     previous.summary = cp.summary
@@ -335,6 +355,140 @@ def _merge_near_duplicates(checkpoints: dict[tuple, CheckpointDraft]) -> None:
                 break
         else:
             candidates.append((cp, text, page, numbers))
+
+    _merge_across_categories(checkpoints)
+
+
+_CATEGORY_PRIORITY = (
+    "资格与符合性", "报价与限价", "技术要求", "评分标准", "商务与合同", "格式与附件", "其他关键要求",
+)
+# 同一引文可能列出多种义务。只从模型拆出的摘要和要求判断主题，不从共用引文推断。
+_TOPIC_GROUPS = (
+    (r"社保|社会保障|社会保险", r"税收|完税|纳税|税款"),
+    (r"货物", r"服务"),
+    (r"货物|技术(?!服务)|产品指标|产品参数", r"服务要求|服务方案|服务指标|服务内容"),
+    (r"财务审计|审计报告|财务报告", r"信用记录|失信|信用查询"),
+    (r"营业执照", r"许可证", r"授权书|授权委托书"),
+    (r"监狱企业", r"残疾人", r"中小企业|小微企业"),
+    (r"承诺[函书]", r"检测报告|检验报告", r"另附说明|说明函", r"授权书|授权委托书"),
+    (r"签字|签名", r"盖章|公章", r"密封", r"加密", r"上传|递交", r"另附说明"),
+)
+_DEVICE = re.compile(
+    r"服务器|交换机|路由器|防火墙|存储阵列|摄像机|摄像头|打印机|扫描仪|台式机|笔记本|显示器|投影仪"
+    r"|(?<![A-Z0-9])[A-Z0-9]+(?:型|类)(?:设备|产品)?|(?:型号[:为]?|设备|产品|品类)[A-Z][A-Z0-9-]*"
+    r"|(?<![A-Z])(?!ISO)[A-Z]+-?\d+[A-Z-]*"
+)
+_ISO_NUMBER = r"(?:27001|9001|20000)(?!\d)"
+_ISO = re.compile(rf"(?<!\d){_ISO_NUMBER}")
+_ISO_ZERO = re.compile(rf"(?<![A-Z0-9])IS0(?={_ISO_NUMBER})")
+_EXTENSION = re.compile(r"\*?\.([A-Z][A-Z0-9]{1,9})(?![A-Z0-9])")
+_EXTRA_DUTY = re.compile(r"另附|另行提交|同时提交|并(?:须|应|需)?(?:提供|提交|附上?|加盖|签署|上传)")
+_ITEM_SCORE = re.compile(r"(?:各得|每项得|每个得|每项加)(\d+(?:\.\d+)?)分(?!钟)")
+_SCORE = re.compile(
+    r"分值区间[:为]?0(?:\.0+)?-\d+(?:\.\d+)?分(?!钟)|"
+    r"(?:合计|共计?|满分|总分|最高得?|最多得?|各得|每项得)?[:为]?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)*分(?!钟)"
+)
+_VALUE = re.compile(
+    r"([+-]?\d+(?:\.\d+)?)(工作日|日历天|天|日|个月|月|年|人|名|万元|亿元|元|小时|分钟|"
+    r"[KMGT]BPS|[KMGT]B|%|台|套|个|次|件|份|项|家)?"
+)
+
+
+def _business_values(text: str) -> set[tuple[str, str]]:
+    text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", _SCORE.sub("", text))
+    return set(_VALUE.findall(text))
+
+
+def _topic_conflict(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    for group in _TOPIC_GROUPS:
+        a = {pattern for pattern in group if re.search(pattern, left)}
+        b = {pattern for pattern in group if re.search(pattern, right)}
+        if a and b and a != b:
+            return True
+    for pattern in (_DEVICE, _ISO, _EXTENSION, _ITEM_SCORE):
+        a, b = set(pattern.findall(left)), set(pattern.findall(right))
+        if a and b and a != b:
+            return True
+    return False
+
+
+def _cross_duplicate(a: CheckpointDraft, b: CheckpointDraft) -> bool:
+    # 同类星号已按更严格的摘要门槛核对，不能再用引文放宽或混入普通项。
+    if a.category == b.category and (a.is_star_clause or b.is_star_clause):
+        return False
+    short, long = sorted((_quote_text(cp.source_refs[0].quote) for cp in (a, b)), key=len)
+    if not short:
+        return False
+    overlap = SequenceMatcher(None, short, long, autojunk=False).ratio()
+    if overlap < 0.80 and not (len(short) >= 12 and short in long):
+        return False
+    return _compatible_content(a, b, overlap=overlap)
+
+
+def _compatible_content(
+    a: CheckpointDraft, b: CheckpointDraft, *, overlap: float | None = None, completion: bool = False,
+) -> bool:
+    # 仅在比对已知认证编号时容忍 O 被识别成 0，不改写原始字段。
+    summaries = [_ISO_ZERO.sub("ISO", _normalized(cp.summary).upper()) for cp in (a, b)]
+    requirements = [_ISO_ZERO.sub("ISO", _normalized(cp.requirement or "").upper()) for cp in (a, b)]
+    left, right = [s + "\n" + r for s, r in zip(summaries, requirements)]
+    # 分字段核对，防止两侧的共用要求掩盖不同摘要（反之亦然）。
+    if _topic_conflict(*summaries) or _topic_conflict(*requirements) or _topic_conflict(left, right):
+        return False
+    for first, second in (summaries, requirements):
+        first_values, second_values = _business_values(first), _business_values(second)
+        if first_values and second_values and first_values != second_values:
+            return False
+    values_a, values_b = _business_values(left), _business_values(right)
+    # 保留同类近似摘要已有的长句补全规则，但不能用相同摘要掩盖不同要求。
+    if completion:
+        return values_a == values_b or (not a.is_star_clause and not (values_a and values_b))
+    if bool(_EXTRA_DUTY.search(left)) != bool(_EXTRA_DUTY.search(right)):
+        return False
+    cores = [_quote_text(_SCORE.sub("", s)) for s in summaries]
+    similarity = SequenceMatcher(None, *cores, autojunk=False).ratio()
+    if values_a != values_b:
+        if (a.is_star_clause and b.is_star_clause) or (values_a and values_b):
+            return False
+        if any(unit for _, unit in values_a | values_b) or similarity < 0.80:
+            return False
+
+    if overlap is not None and similarity < 0.45:
+        if 0.80 <= overlap <= 0.88:
+            return False
+        # 格式和资格描述常用不同措辞。只有同一明确对象才能补足摘要相似度。
+        shared = _enterprises(a) & _enterprises(b)
+        if not (shared or set(_EXTENSION.findall(left)) & set(_EXTENSION.findall(right))
+                or ("ISO" in left and "ISO" in right and set(_ISO.findall(left)) & set(_ISO.findall(right)))):
+            return False
+    return True
+
+
+def _merge_across_categories(checkpoints: dict[tuple, CheckpointDraft]) -> None:
+    groups = defaultdict(list)
+    for key, cp in checkpoints.items():
+        if cp.summary == REMINDER:
+            continue
+        first = cp.source_refs[0]
+        clusters = groups[first.doc_id, first.page, cp.lot_code]
+        # 每一对都必须可合并，避免共用一条宽泛描述时顺带吞掉另一项独立义务。
+        for cluster in clusters:
+            if all(_cross_duplicate(checkpoints[k], cp) for k in cluster):
+                cluster.append(key)
+                break
+        else:
+            clusters.append([key])
+
+    for clusters in groups.values():
+        for first_key, *others in clusters:
+            previous = checkpoints[first_key]
+            for key in others:
+                cp = checkpoints.pop(key)
+                _merge_checkpoint(previous, cp)
+                previous.summary = max(previous.summary, cp.summary, key=len)
+                previous.category = min(previous.category, cp.category, key=_CATEGORY_PRIORITY.index)
 
 
 def _extract_segments(segments, extract, max_workers, check_stop, failed):
@@ -486,6 +640,7 @@ def extract_tender_documents(
     max_pages: int = 6,
 ) -> ExtractionResult:
     originals = {p.key: p for p in pages if _readable(p)}
+    page_sections = infer_page_sections(originals.values())
     texts = {key: _quote_text(p.text) for key, p in originals.items()}
     segments = build_segments(originals.values(), target_chars=target_chars, max_chars=max_chars,
                               overlap_pages=overlap_pages, max_pages=max_pages)
@@ -523,7 +678,9 @@ def extract_tender_documents(
             keys = {(r.doc_id, r.page) for r in refs}
             if not refs or (target is not None and target not in keys):
                 continue
-            key = (_normalized(cp.lot_code), refs[0].doc_id, refs[0].page, _normalized(cp.summary))
+            # 同摘要也可能对应不同义务，保留要求差异供后续核对。
+            key = (_normalized(cp.lot_code), refs[0].doc_id, refs[0].page, _normalized(cp.summary),
+                   cp.category, _normalized(cp.requirement or ""))
             scope = cp.scope
             if scope == "non_bid_rule" and cp.severity == "red":
                 if switches.allow_import != "yes" and re.search(r"(?:不允许|禁止|不接受).{0,6}进口", cp.summary):
@@ -552,7 +709,7 @@ def extract_tender_documents(
         parts = [switches_xml]
         for p in segment:
             alias = aliases.setdefault(p.doc_id, f"D{len(aliases) + 1}")
-            parts.append(_wrap(p, alias))
+            parts.append(_wrap(p, alias, page_sections.get(p.key)))
         return _TenderPrompt("\n".join(parts), {alias: doc for doc, alias in aliases.items()})
 
     def cache_key(purpose):
@@ -610,8 +767,11 @@ def extract_tender_documents(
         if key in covered:
             continue
         doc, page = key
-        context = [_wrap(originals[doc, i], "D1") for i in range(page - 1, page + 2) if (doc, i) in originals]
-        target = _wrap(replace(originals[key], text="\n".join(lines)), "D1")
+        context = [
+            _wrap(originals[doc, i], "D1", page_sections.get((doc, i)))
+            for i in range(page - 1, page + 2) if (doc, i) in originals
+        ]
+        target = _wrap(replace(originals[key], text="\n".join(lines)), "D1", page_sections.get(key))
         rescue_prompt = _TenderPrompt(
             f"{switches_xml}\n目标文件 D1 第 {page} 页，符号行如下：\n{target}\n上下文：\n" + "\n".join(context),
             {"D1": doc},
@@ -638,6 +798,8 @@ def extract_tender_documents(
     run.check_stop()
     rows = []
     for i, cp in enumerate(checkpoints.values(), 1):
+        first = cp.source_refs[0]
+        section = page_sections[first.doc_id, first.page]
         refs = [dict(r.model_dump(mode="json"), file_name=originals[r.doc_id, r.page].file_name,
                      lot_code=cp.lot_code, is_star_clause=cp.is_star_clause) for r in cp.source_refs]
         rows.append(dict(
@@ -646,6 +808,7 @@ def extract_tender_documents(
             structured_spec_json=dict(
                 condition=cp.condition or "无前提", requirement=cp.requirement or cp.summary,
                 scope=_marked_scope(cp.summary) or cp.scope, proof_required=cp.proof_required,
+                section_path=section.section_path, section_authority=section.section_authority,
             ),
             content_hash=compute_content_hash(cp.category, cp.severity, cp.summary, limits.get(cp.lot_code)),
         ))

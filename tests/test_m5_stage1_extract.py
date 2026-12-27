@@ -22,7 +22,7 @@ from bid_precheck.llm_client import FakeModelClient, ModelOutputError, ModelTran
 from bid_precheck.stage1_extractor import (
     REMINDER, ExtractionStopped, TenderPageInput, build_segments, compute_content_hash,
     extract_tender_documents, render_outline_docx, render_outline_markdown, scan_key_symbol_pages,
-    select_unit_price_limit_pages,
+    _wrap, select_unit_price_limit_pages,
 )
 from bid_precheck.stage1_prompts import (
     STAGE1_ADDENDUM_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT, STAGE1_SEGMENT_SYSTEM_PROMPT,
@@ -31,6 +31,7 @@ from bid_precheck.stage1_prompts import (
     RescueLegendItem, SegmentExtractionOutput, SourceRefDraft, UnitPriceLimitsOutput,
 )
 from bid_precheck.stage3_reviewer import review_single_checkpoint
+from bid_precheck.tender_sections import PageSection, infer_page_sections
 from bid_precheck.worker import ReviewWorker
 
 from .conftest import _env, login
@@ -1087,7 +1088,8 @@ def test_集成_拆解确认与版本全流程(client, stage_db, superuser, monk
     row, = draft["checkpoints"]
     assert row["source_refs_json"][0]["doc_id"] == doc and row["status"] == "pending"
     assert row["structured_spec_json"] == dict(condition="无前提", requirement=row["summary"],
-                                                scope="in_bid", proof_required="none")
+                                               scope="in_bid", proof_required="none",
+                                               section_path="", section_authority="unknown")
     edit = "/api/checkpoints/" + row["id"]
     for who in ("a_tech", "b_admin"):
         login(client, who)
@@ -1614,7 +1616,8 @@ def test_四要素默认值与指纹兼容(extra):
     result, _ = extract([page(1, TEXT)], dict(checkpoints=[item]))
     row, = result.checkpoints
     assert row["structured_spec_json"] == dict(condition="无前提", requirement=item["summary"],
-                                               scope="in_bid", proof_required="none")
+                                               scope="in_bid", proof_required="none",
+                                               section_path="", section_authority="unknown")
     assert row["content_hash"] == compute_content_hash(item["category"], item["severity"], item["summary"], None)
 
 
@@ -1644,7 +1647,8 @@ def test_同页包含合并保留适用条件和最严证明(reverse):
     row, = result.checkpoints
     assert row["summary"] == full
     assert row["structured_spec_json"] == dict(condition=b["condition"], requirement=b["requirement"],
-                                               scope="in_bid", proof_required="evidence_doc")
+                                               scope="in_bid", proof_required="evidence_doc",
+                                               section_path="", section_authority="unknown")
 
 
 @pytest.mark.parametrize("first,second", [
@@ -1678,7 +1682,7 @@ def test_同页一侧无数字时长短包含仍合并(reverse):
 
 
 @pytest.mark.parametrize("other,expected", [({}, 1), (dict(is_star_clause=True), 2),
-                                           (dict(lot_code="A"), 2), (dict(category="技术要求"), 2),
+                                           (dict(lot_code="A"), 2), (dict(category="技术要求"), 1),
                                            (dict(source_refs=[ref(n=2)]), 2)])
 def test_同页相似度四分之三及隔离边界(other, expected):
     a = cp(ref(), summary="投标人须承诺免费维修故障设备一年")
@@ -1708,12 +1712,16 @@ def test_同页星号相似或包含保留长摘要与出处(brief, full, revers
     dict(is_star_clause=False), dict(summary="设备必须支持200Mbps接入"),
     dict(summary="设备必须支持Mbps接入"),
 ])
-def test_星号跨页分包类别标记或数字不同不合并(change):
+def test_星号跨页分包标记或数字隔离及同引文跨分类合并(change):
     first = dict(cp(ref(), summary="设备须支持100Mbps接入"), is_star_clause=True)
     second = dict(first, summary="设备必须支持100Mbps接入")
     second.update(change)
     result, _ = extract([page(1, TEXT), page(2, TEXT)], dict(checkpoints=[first, second]))
-    assert len(result.checkpoints) == 2
+    if "category" in change:
+        row, = result.checkpoints
+        assert row["category"] == "资格与符合性" and row["source_refs_json"][0]["is_star_clause"]
+    else:
+        assert len(result.checkpoints) == 2
 
 
 @pytest.mark.parametrize("brief,full", [
@@ -1773,3 +1781,336 @@ def test_集成_小额调用按任务累计后落库(client, stage_db):
     assert result["status"] == "completed"
     # 总开关和正文各 0.00004 元，逐笔四舍五入会变成零。
     assert Decimal(result["cost_cny"]) == Decimal("0.0001")
+
+
+@pytest.mark.parametrize("title,authority", [
+    ("第一章 招标公告", "front_table"), ("第2篇 投标邀请", "front_table"),
+    ("第二章 投标人须知前附表", "front_table"), ("第三部分 实质性条款汇总", "front_table"),
+    ("第四章 采购需求", "specific_requirement"), ("第五章 评标方法和评分标准", "specific_requirement"),
+    ("第三章 投标人须知", "general_template"), ("第六章 合同范本", "general_template"),
+    ("第七章 投标文件格式", "reference_template"), ("第八章 附件", "reference_template"),
+    ("第九章 现有系统", "background_info"), ("第十章 名词解释", "unknown"),
+])
+def test_章节效力与当页生效(title, authority):
+    sections = infer_page_sections([page(1, "第一部分 其他\n一、说明\n  " + title)])
+    assert sections[DOC, 1] == PageSection(title, authority)
+
+
+def test_章节按文件逐页延续且略过目录组成汇总和不可读页():
+    other = uuid4()
+    pages = [
+        page(1, "第五部分 采购需求\n一、项目背景"),
+        page(2, "目录\n第六章 投标人须知……9"),
+        page(3, "招标文件组成包括第一章 招标公告、第二章 投标人须知、第三章 评标标准。"),
+        page(4, "第六章 中标合同", status="fast_fail"), page(5, "  "),
+        page(6, "正文"), page(7, "二、技术要求\n1.投标人须提供检测报告"),
+        page(8, "接上页"), page(1, "正文", other),
+        page(2, "第六章 中标合同\n（一）专用条款", other), page(3, "1. 通用条款", other),
+        page(4, "第七章 合同条款\n二、专用条款", other),
+    ]
+    sections = infer_page_sections(reversed(pages))
+    assert sections[DOC, 1] == sections[DOC, 6] == PageSection("第五部分 采购需求 > 一、项目背景", "background_info")
+    assert sections[DOC, 2] == sections[DOC, 3] == sections[other, 1] == PageSection("", "unknown")
+    assert (DOC, 4) not in sections and (DOC, 5) not in sections
+    assert sections[DOC, 7] == sections[DOC, 8] == PageSection("第五部分 采购需求 > 二、技术要求", "specific_requirement")
+    assert sections[other, 2] == PageSection("第六章 中标合同 > （一）专用条款", "front_table")
+    assert sections[other, 3] == PageSection("第六章 中标合同 > 1. 通用条款", "general_template")
+    assert sections[other, 4] == PageSection("第七章 合同条款 > 二、专用条款", "front_table")
+
+
+def test_组成汇总跨页溢出只跳过页首续章():
+    pages = [
+        page(1, "第二章 投标人须知"),
+        page(2, "（一）招标文件包括下列内容\n第一章 公告\n第二章 须知\n第三章 评标标准\n第四章 采购需求\n第五章 合同"),
+        page(3, "第六章 投标文件格式\n（二）招标文件的检查及阅读"),
+        page(4, "接上页"),
+        page(5, "第六章 投标文件格式"),
+    ]
+    sections = infer_page_sections(pages)
+    assert sections[DOC, 2] == PageSection("", "unknown")
+    assert sections[DOC, 3] == sections[DOC, 4] == PageSection(
+        "第二章 投标人须知 > （二）招标文件的检查及阅读", "general_template"
+    )
+    assert sections[DOC, 5] == PageSection("第六章 投标文件格式", "reference_template")
+
+
+@pytest.mark.parametrize("continuation,expected", [
+    ("\n 4 \n第十一章 投标文件格式\n第12章 采购需求", "第二章 投标人须知 > 一、前附表"),
+    ("第12章 采购需求", "第12章 采购需求"),
+    ("正文\n第十一章 采购需求", "第十一章 采购需求"),
+    ("第11章 投标文件格式\n正文\n第十二章 采购需求", "第十二章 采购需求"),
+])
+def test_组成汇总跨不可读页只延续连续章号(continuation, expected):
+    pages = [page(1, "第二章 投标人须知\n一、前附表"), page(2, "第8章 甲\n第9章 乙\n第10章 丙"),
+             page(3, "空", status="fast_fail"), page(4, continuation)]
+    assert infer_page_sections(pages)[DOC, 4].section_path == expected
+
+
+@pytest.mark.parametrize("line", [
+    "请参阅第五部分 采购需求", "第五部分。采购人另行说明", "第五部分，采购需求", "第五部分；合同范本",
+    "第五部分规定的技术要求由采购人解释", "第五部分 采购需求……35", "第五部分 采购需求" + "内容" * 20,
+    "1. 应按要求提交材料", "二、采购人有权终止。", "1.2 技术要求", "一、不得转包",
+])
+def test_正文引用和编号条文不覆盖章节(line):
+    sections = infer_page_sections([page(1, "第二章 投标人须知\n一、前附表"), page(2, line)])
+    assert sections[DOC, 2] == PageSection("第二章 投标人须知 > 一、前附表", "front_table")
+
+
+def test_章节属性转义与旧包装兼容():
+    p = page(1, "测试<&>")
+    old = _wrap(p, "D1")
+    assert old == _wrap(p, "D1", PageSection("", "unknown"))
+    assert ElementTree.fromstring(old).attrib == {"doc_id": "D1", "page": "1"}
+    path = '第二章 "A&B" > <标题>'
+    wrapped = ElementTree.fromstring(_wrap(p, section=PageSection(path, "unknown")))
+    assert wrapped.attrib == dict(doc_id=str(DOC), page="1", section=path, authority="unknown")
+    assert wrapped.text == p.text
+
+
+def test_章节贯穿主段限价和补捞且只用首个有效出处():
+    pages = [page(1, "第一章 招标公告\n" + TEXT), page(2, "第二章 采购需求\n控制单价 2 3.10\n" + STAR)]
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.purpose == "stage1_rescue_symbols":
+            return json.dumps(dict(checkpoints=[cp(ref(quote="无此引文"), ref(n=2, quote=STAR), ref())]))
+        if request.purpose == "stage1_extract_segment":
+            return json.dumps(dict(checkpoints=[]))
+        return "{}"
+
+    result = extract_tender_documents(pages, tenant_id=DOC, model_client=fake(respond, switches=respond), max_workers=1)
+    switches, first, second, prices, rescue = requests
+    assert "authority=" not in switches.user_prompt and "section=" not in switches.user_prompt
+    front = 'page="1" section="第一章 招标公告" authority="front_table"'
+    need = 'page="2" section="第二章 采购需求" authority="specific_requirement"'
+    assert front in first.user_prompt and need in second.user_prompt and need in prices.user_prompt
+    assert rescue.user_prompt.count(need) == 2 and front in rescue.user_prompt
+    row, = result.checkpoints
+    assert row["structured_spec_json"] == dict(condition="无前提", requirement=row["summary"], scope="in_bid",
+                                               proof_required="none", section_path="第二章 采购需求",
+                                               section_authority="specific_requirement")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("extra", ["共3分", "满分3分", "分档为1/2/3分"])
+def test_跨分类同一组认证补充分值保留严等级和完整描述(reverse, extra):
+    brief = "ISO27001/9001/20000各得1分"
+    full = brief + "，" + extra
+    a = dict(cp(ref(quote=brief), summary=brief, severity="red"), category="技术要求",
+             proof_required="statement", is_star_clause=True, requirement=brief)
+    b = dict(cp(ref(quote=full), summary=full, severity="yellow"), category="评分标准",
+             proof_required="evidence_doc", requirement=full)
+    items = [b, a] if reverse else [a, b]
+    result, _ = extract([page(1, full)], dict(checkpoints=items))
+    row, = result.checkpoints
+    assert (row["category"], row["severity"], row["summary"]) == ("技术要求", "red", full)
+    assert row["structured_spec_json"]["proof_required"] == "evidence_doc"
+    assert row["structured_spec_json"]["requirement"] == full
+    assert [r["quote"] for r in row["source_refs_json"]] == [i["summary"] for i in items]
+    assert all(r["is_star_clause"] for r in row["source_refs_json"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("category,brief,full,severity", [
+    ("评分标准", "ISO27001、ISO9001、ISO20000体系认证证书各得1分",
+     "ISO27001、ISO9001、ISO20000体系认证证书各得1分，不提供不得分（共3分）", "yellow"),
+    ("格式与附件", "电子投标文件须用指定客户端制作，扩展名为*.SXSTF",
+     "须使用官方电子采购文件制作工具最新版本制作扩展名为*.SXSTF的电子投标文件", "red"),
+])
+def test_同分类同引文补充总分或改写格式保留完整描述与严等级(category, brief, full, severity, reverse):
+    a = dict(cp(ref(quote=full), summary=brief, severity=severity), category=category, requirement=brief)
+    b = dict(a, summary=full, requirement=full, severity="format" if category == "格式与附件" else severity)
+    result, _ = extract([page(1, full)], dict(checkpoints=[b, a] if reverse else [a, b]))
+    row, = result.checkpoints
+    assert (row["category"], row["severity"], row["summary"]) == (category, severity, full)
+    assert row["structured_spec_json"]["requirement"] == full
+    assert len(row["source_refs_json"]) == 1
+
+
+def test_同分类认证比对兼容证书编号字形和分值区间():
+    brief = "ISO27001、ISO9001、ISO20000体系认证证书各得1分"
+    full = "ISO27001、ISO9001、ISO20000三项认证证书各得1分，不提供不得分（共3分）"
+    quote = "三项体系认证证书各得1分，不提供不得分"
+    a = dict(cp(ref(quote=quote), summary=brief, severity="yellow"), category="评分标准",
+             requirement="IS027001、IS09001、IS020000各得1分，共3分")
+    b = dict(a, summary=full, requirement="ISO27001、ISO9001、ISO20000各得1分，分值区间0.0-3.0分")
+    result, _ = extract([page(1, quote)], dict(checkpoints=[a, b]))
+    row, = result.checkpoints
+    assert row["summary"] == full
+    assert row["structured_spec_json"]["requirement"] == b["requirement"]
+
+
+def test_跨分类三类企业各自归并并优先资格():
+    quote = "监狱企业、残疾人福利性单位和中小企业应按规定提交相应证明"
+    items = []
+    for entity in ("监狱企业", "残疾人", "中小企业"):
+        items.extend([
+            dict(cp(ref(quote=quote), summary=entity + "证明格式", severity="format"), category="格式与附件"),
+            dict(cp(ref(quote=quote), summary="核验" + entity + "资格"), category="资格与符合性"),
+        ])
+    result, _ = extract([page(1, quote)], dict(checkpoints=items))
+    assert [r["category"] for r in result.checkpoints] == ["资格与符合性"] * 3
+    assert [r["summary"] for r in result.checkpoints] == ["监狱企业证明格式", "残疾人证明格式", "中小企业证明格式"]
+
+
+def test_跨分类同一文件格式合并但保留另附说明():
+    quote = "投标文件须使用*.SXSTF格式，并另附说明"
+    items = [
+        dict(cp(ref(quote=quote), summary="电子标书扩展名*.SXSTF", severity="format"), category="格式与附件"),
+        dict(cp(ref(quote=quote), summary="须用*.SXSTF"), category="资格与符合性"),
+        dict(cp(ref(quote=quote), summary="另附说明"), category="其他关键要求"),
+    ]
+    result, _ = extract([page(1, quote)], dict(checkpoints=items))
+    assert [(r["category"], r["severity"]) for r in result.checkpoints] == [
+        ("资格与符合性", "red"), ("其他关键要求", "red"),
+    ]
+
+
+@pytest.mark.parametrize("left,right", [
+    ("依法缴纳社保", "依法缴纳税收"), ("社会保障证明", "完税证明"),
+    ("货物技术指标", "服务要求"), ("产品指标", "服务方案"),
+    ("财务审计报告", "失信信用记录"), ("营业执照", "授权书"), ("营业执照", "许可证"),
+    ("监狱企业", "残疾人福利性单位"), ("中小企业", "监狱企业"),
+    ("ISO27001", "ISO9001"), ("ISO9001", "ISO20000"),
+    ("路由器", "交换机"), ("型号AX100", "型号BX100"),
+    ("30天", "60天"), ("20万元", "20元"), ("5000元", "8000元"), ("3个月", "3年"),
+    ("4人", "人员"), ("3名", "若干名"), ("10Gbps", "10TB"), ("10%", "10"),
+    ("须提供承诺函", "须提供第三方检测报告"), ("须提供承诺函", "须提供承诺函及检测报告"),
+])
+@pytest.mark.parametrize("category", ["技术要求", "资格与符合性"])
+def test_同引文即使摘要相同也保留独立要求(left, right, category):
+    quote = f"投标人应逐项满足以下要求：{left}，{right}"
+    a = dict(cp(ref(quote=quote), summary="核查响应情况"), category="技术要求", requirement=left)
+    b = dict(a, category=category, requirement=right)
+    result, _ = extract([page(1, quote)], dict(checkpoints=[a, b]))
+    assert [r["structured_spec_json"]["requirement"] for r in result.checkpoints] == [left, right]
+
+
+@pytest.mark.parametrize("first,second,star", [
+    ("设备性能评分指标为100", "设备性能评分指标为200", True),
+    ("设备性能评分指标为100", "设备性能评分指标", True),
+    ("存储容量不低于1TB", "存储容量不低于2TB", True),
+    ("缴纳社保的证明材料", "缴纳税收的证明材料", False),
+    ("须提供货物技术指标说明", "须提供服务要求说明", False),
+    ("投标人须提供货物清单", "投标人须提供服务清单", False),
+    ("投标人须提交监狱企业证明材料", "投标人须提交中小企业证明材料", False),
+    ("投标人须按要求提交承诺函原件", "投标人须按要求提交检测报告原件", False),
+    ("电子文件格式", "另附说明", False),
+])
+@pytest.mark.parametrize("category", ["技术要求", "评分标准"])
+def test_相同引文不同主题或星号指标不合并(first, second, star, category):
+    quote = first + "；" + second
+    items = [dict(cp(ref(quote=quote), summary=s), category=c, is_star_clause=star)
+             for s, c in [(first, "技术要求"), (second, category)]]
+    result, _ = extract([page(1, quote)], dict(checkpoints=items))
+    assert len(result.checkpoints) == 2
+
+
+@pytest.mark.parametrize("common,tail,summary,expected", [
+    ("一二三四五六七八", "甲乙", "须用*.SXSTF", 1),
+    ("一二三四五六七八", "甲乙", "另附说明", 2),
+    ("一二三四五六七", "甲乙丙", "须用*.SXSTF", 2),
+])
+def test_跨分类引文临界值与摘要保守策略(common, tail, summary, expected):
+    q1, q2 = common + tail, common + "天地人"[:len(tail)]
+    a = cp(ref(quote=q1), summary="须用*.SXSTF")
+    b = dict(cp(ref(quote=q2), summary=summary), category="格式与附件")
+    result, _ = extract([page(1, q1 + "\n" + q2)], dict(checkpoints=[a, b]))
+    assert len(result.checkpoints) == expected
+
+
+@pytest.mark.parametrize("change", ["分包", "页码", "文件", "提醒"])
+def test_跨分类合并不越界(change):
+    other = uuid4()
+    a = cp(ref())
+    b = dict(a, category="技术要求")
+    if change == "分包":
+        b["lot_code"] = "B"
+    elif change == "页码":
+        b["source_refs"] = [ref(n=2)]
+    elif change == "文件":
+        b["source_refs"] = [ref(other)]
+    else:
+        a["summary"] = b["summary"] = REMINDER
+    result, _ = extract([page(1, TEXT), page(2, TEXT), page(1, TEXT, other)], dict(checkpoints=[a, b]))
+    assert len(result.checkpoints) == 2
+
+
+@pytest.mark.parametrize("title,authority", [
+    ("投标材料格式", "reference_template"), ("投标文件构成及格式", "reference_template"),
+    ("招标内容及采购要求", "specific_requirement"), ("评审办法及标准", "specific_requirement"),
+    ("合同基本条款", "unknown"),
+])
+def test_常见等义章标题(title, authority):
+    assert infer_page_sections([page(1, "第三章 " + title)])[DOC, 1].section_authority == authority
+
+
+def test_仅空格分隔的表格小节需命中标题词():
+    pages = [page(1, "第五部分 采购需求\n1 项目背景"), page(2, "2 普通产品名称\n第五部分采购人将另行通知")]
+    sections = infer_page_sections(pages)
+    assert sections[DOC, 1] == sections[DOC, 2] == PageSection("第五部分 采购需求 > 1 项目背景", "background_info")
+
+
+@pytest.mark.parametrize("first,second,expected", [
+    ("要求提交响应文件", "要求提交响应文件并加盖公章", 2),
+    ("每项得1分", "每项得2分", 2),
+    ("每项得1分", "每项得1分，满分3分", 1),
+    ("ISO27001/9001/20000各得1分", "ISO27001、ISO9001、ISO20000各得1分，共3分", 1),
+    ("须在10分钟内响应", "须在20分钟内响应", 2),
+])
+@pytest.mark.parametrize("category", ["报价与限价", "评分标准"])
+def test_相同摘要区分新增义务或单项分值冲突(first, second, expected, category):
+    a = dict(cp(ref()), requirement=first)
+    b = dict(a, category=category, requirement=second)
+    result, _ = extract([page(1, TEXT)], dict(checkpoints=[a, b]))
+    assert len(result.checkpoints) == expected
+
+
+@pytest.mark.parametrize("length,expected", [(11, 2), (12, 1)])
+def test_跨分类长短引文包含门槛(length, expected):
+    short = "一二三四五六七八九十甲乙"[:length]
+    full = "请按照以下规定编制材料" + short + "并于截止日期前提交"
+    a = cp(ref(quote=short))
+    b = dict(cp(ref(quote=full)), category="其他关键要求")
+    result, _ = extract([page(1, full)], dict(checkpoints=[a, b]))
+    assert len(result.checkpoints) == expected
+
+
+def test_宽泛摘要不串联合并互斥要求():
+    common = dict(cp(ref()), category="格式与附件")
+    items = [common, dict(common, category="商务与合同", requirement="依法缴纳社会保障资金"),
+             dict(common, category="资格与符合性", requirement="依法缴纳税收")]
+    result, _ = extract([page(1, TEXT)], dict(checkpoints=items))
+    assert [r["structured_spec_json"]["requirement"] for r in result.checkpoints] == [
+        "依法缴纳社会保障资金", "依法缴纳税收",
+    ]
+
+
+def test_跨分类共用要求不能掩盖星号摘要分别提取的指标():
+    quote = "主机内存容量为64GB，备机内存容量为32GB"
+    items = [dict(cp(ref(quote=quote), summary=summary), category=c, is_star_clause=True, requirement=quote)
+             for summary, c in zip(quote.split("，"), ("技术要求", "评分标准"))]
+    result, _ = extract([page(1, quote)], dict(checkpoints=items))
+    assert len(result.checkpoints) == 2
+
+
+@pytest.mark.parametrize("high,low", [
+    ("资格与符合性", "报价与限价"), ("报价与限价", "技术要求"), ("技术要求", "评分标准"),
+    ("评分标准", "商务与合同"), ("商务与合同", "格式与附件"), ("格式与附件", "其他关键要求"),
+])
+def test_跨分类业务优先级独立于严重程度(high, low):
+    items = [dict(cp(ref(), severity="red"), category=low), dict(cp(ref(), severity="format"), category=high)]
+    result, _ = extract([page(1, TEXT)], dict(checkpoints=items))
+    row, = result.checkpoints
+    assert row["category"] == high and row["severity"] == "red"
+
+
+@pytest.mark.parametrize("category", ["报价与限价", "资格与符合性"])
+def test_同一主题在引文临界且摘要差异大时保守不合(category):
+    common = "一二三四五六七八"
+    first, second = common + "甲乙", common + "丙丁"
+    items = [cp(ref(quote=first), summary="监狱企业声明函填写说明"),
+             dict(cp(ref(quote=second), summary="审查供应商是否属于监狱企业"), category=category)]
+    result, _ = extract([page(1, first + second)], dict(checkpoints=items))
+    assert len(result.checkpoints) == 2
