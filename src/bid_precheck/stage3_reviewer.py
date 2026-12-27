@@ -58,13 +58,21 @@ def manual_reason(summary: str) -> str | None:
 
 
 def manual_scope(checkpoint: dict) -> Literal["manual_seal", "platform_external"] | None:
-    scope = (checkpoint.get("structured_spec_json") or {}).get("scope")
+    spec = checkpoint.get("structured_spec_json") or {}
+    scope = spec.get("scope")
     if scope in ("manual_seal", "platform_external"):
         return scope
-    reason = manual_reason(checkpoint.get("summary") or "")
+    if scope == "non_bid_rule":
+        return None
+    summary = checkpoint.get("summary") or ""
+    reason = manual_reason(summary)
     if reason == _MANUAL_REASONS["manual_seal"]:
         return "manual_seal"
     if reason == _MANUAL_REASONS["platform_external"]:
+        return "platform_external"
+    text = f"{summary} {spec.get('requirement') or ''}"
+    if (re.search(r"(?:上传|提交|递交|加密上传).*电子投标文件|电子投标文件.*(?:上传|加密)|按投标工具.*上传", text)
+            and not re.search(r"营业执照|证书|声明函|承诺函|业绩|合同|参数|报价表|偏离表|方案|扫描件|复印件", text)):
         return "platform_external"
     return None
 
@@ -110,7 +118,7 @@ def build_manual_checklist_findings(checkpoints: list[dict]) -> list[FindingDraf
 
 def skip_retrieval(checkpoint: dict) -> bool:
     scope = (checkpoint.get("structured_spec_json") or {}).get("scope")
-    return scope in ("non_bid_rule", "manual_seal", "platform_external") or bool(manual_reason(checkpoint["summary"]))
+    return scope == "non_bid_rule" or manual_scope(checkpoint) is not None
 
 
 def is_low_risk(checkpoint: dict) -> bool:
@@ -713,12 +721,22 @@ def _build_checkpoint_finding(cp, reason, refs, level="need_human"):
     )]
 
 
+def _is_quantitative_yellow(cp: dict) -> bool:
+    if cp["severity"] != "yellow":
+        return False
+    spec = cp.get("structured_spec_json") or {}
+    return any(
+        isinstance(text, str) and re.search(r"[▲△]|\d+(?:\.\d+)?\s*(?:小时|分钟|天|日历天|工作日|个月|年|人|名|次)", text)
+        for text in (cp.get("summary"), spec.get("requirement"))
+    )
+
+
 def _needs_recheck(cp, parsed, has_body_quote):
     spec = cp.get("structured_spec_json") or {}
     return (parsed.status == "pass" and has_body_quote and "前提不适用" not in parsed.diff_reason
-            and (cp["severity"] == "red" or (
-                cp["severity"] == "yellow" and spec.get("proof_required") == "evidence_doc"
-            )))
+            and (cp["severity"] == "red"
+                 or (cp["severity"] == "yellow" and spec.get("proof_required") == "evidence_doc")
+                 or _is_quantitative_yellow(cp)))
 
 
 def _counter_refs(answer, by_key):
@@ -745,6 +763,13 @@ def _review_trace(initial, counter, fallback=None):
     return trace
 
 
+def _is_optional_non_red_condition(cp: dict, condition: str) -> bool:
+    # 强制词优先，包括含有“强制”的“非强制”。
+    if re.search(r"进口|联合体|专门面向|预留|强制", condition):
+        return False
+    return is_low_risk(cp) or bool(re.search(r"残疾人福利性单位|监狱企业|优先采购|可选加分|多包", condition))
+
+
 def _finalize_parsed_checkpoint(cp, parsed, verified, counter, *, by_key, switches, scan_pages):
     refs, has_body_quote = verified
     reason = None
@@ -752,9 +777,12 @@ def _finalize_parsed_checkpoint(cp, parsed, verified, counter, *, by_key, switch
     inapplicable = "前提不适用" in parsed.diff_reason
     if parsed.status == "pass":
         condition = (cp.get("structured_spec_json") or {}).get("condition")
-        if (inapplicable and not parsed.evidence_refs and isinstance(condition, str)
-                and _excluded_by_switch(condition, switches)):
-            return []
+        if inapplicable and not parsed.evidence_refs and isinstance(condition, str):
+            if _excluded_by_switch(condition, switches):
+                return []
+            if (cp["severity"] != "red" and condition.strip() not in ("", "无前提")
+                    and _is_optional_non_red_condition(cp, condition)):
+                return []
         if not refs:
             if is_low_risk(cp) and ((inapplicable and not condition) or any(
                 (page := by_key.get((str(r.doc_id), r.page))) is not None
@@ -822,9 +850,10 @@ def review_single_checkpoint(
     should_stop=None, on_cost=None, propagate_recheck_errors: bool = False,
 ) -> CheckpointReviewResult:
     scope = (checkpoint.get("structured_spec_json") or {}).get("scope")
-    if scope == "non_bid_rule" or (not emit_manual and manual_scope(checkpoint) is not None):
+    manual = manual_scope(checkpoint)
+    if scope == "non_bid_rule" or (not emit_manual and manual is not None):
         return CheckpointReviewResult([])
-    reason = _MANUAL_REASONS.get(scope) if isinstance(scope, str) and scope else manual_reason(checkpoint["summary"])
+    reason = _MANUAL_REASONS.get(manual)
     if reason or not pages:
         return CheckpointReviewResult(_build_checkpoint_finding(
             checkpoint, reason or "未找到相关投标文件页面，请人工核对是否已响应。", [],

@@ -751,6 +751,37 @@ def test_自检分组优先结构范围并兼容旧标记():
     )
 
 
+@pytest.mark.parametrize("summary,requirement,scope,expected", [
+    ("上传加密的电子投标文件", "", "in_bid", "platform_external"),
+    ("投标操作", "按时递交电子投标文件", None, "platform_external"),
+    ("电子投标文件须加密", "", None, "platform_external"),
+    ("按投标工具提示上传", "", None, "platform_external"),
+    ("提交电子投标文件", "", "non_bid_rule", None),
+    ("【封装前人工自检】电子投标文件加密上传", "", "in_bid", "manual_seal"),
+    ("电子投标文件中须附营业执照扫描件", "", None, None),
+    ("上传电子投标文件", "须附营业执照扫描件", "in_bid", None),
+    ("报价表", "电子投标文件须加密上传", None, None),
+    ("按投标工具要求上传技术参数", "", None, None),
+])
+def test_电子上传分流排除实质内容和非投标规则(summary, requirement, scope, expected):
+    cp = dict(CP, summary=summary, structured_spec_json=dict(scope=scope, requirement=requirement))
+    assert manual_scope(cp) == expected
+
+
+def test_电子上传只进平台清单且不入批():
+    upload = dict(CP, code="A", summary="上传电子投标文件")
+    external = dict(CP, id=uuid4(), code="B", summary="【平台另交】提交附件")
+    checkpoints = [upload, external]
+    finding, = build_manual_checklist_findings(checkpoints)
+    assert finding.checkpoint_snapshot_text == "【电子投标平台另交材料自检清单】（共 2 项）"
+    assert "A：上传电子投标文件" in finding.diff_reason and "B：提交附件" in finding.diff_reason
+    assert not plan_checkpoint_batches(checkpoints)
+    result = review_bid_checkpoints(checkpoints, [PAGE], tenant_id="t", model_client=None)
+    assert result.results_by_cp_id[str(upload["id"])].findings == []
+    direct = review_single_checkpoint(upload, [PAGE], tenant_id="t", model_client=None, emit_manual=True)
+    assert "平台另交" in direct.findings[0].diff_reason
+
+
 @pytest.mark.parametrize("tag", ["【封装前人工自检】", "【平台另交】"])
 def test_清单摘要限长且未展示条目仍参与指纹(tag):
     group = [dict(code=f"C{i:02d}", summary=tag + " 核" + "对" * 48, content_hash=str(i)) for i in range(32)]
@@ -1591,6 +1622,28 @@ def test_黄灯证明材料复核按要点定级(settings, proof, enabled, reaso
     assert result.cost_cny == D(".002") * len(requests)
 
 
+@pytest.mark.parametrize("summary,requirement,recheck", [
+    ("▲服务保障", "响应及时", True),
+    ("售后响应", "△到场服务", True),
+    ("0.5小时内响应", "提供服务", True),
+    ("到场服务", "4小时内到场", True),
+    ("团队至少10人", "", True),
+    ("服务次数", "每年不少于 3 次", True),
+    ("服务质量", "根据完整性酌情评分", False),
+    ("满分3分", "每项得0.5分", False),
+])
+def test_黄灯标记和量化门槛复核排除纯分值(settings, summary, requirement, recheck):
+    cp = dict(CP, severity="yellow", summary=summary,
+              structured_spec_json=dict(proof_required="none", requirement=requirement))
+    calls = []
+    answer = json.dumps(dict(status="pass", diff_reason="已响应",
+                             evidence_refs=[dict(doc_id=str(DOC), page=2, quote=TEXT)]))
+    model = FakeModelClient(settings, lambda req: calls.append(req.purpose) or answer)
+    result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model, red_pass_recheck=True)
+    assert calls == ["stage3_checkpoint"] + ["stage3_checkpoint_recheck"] * recheck
+    assert not result.findings
+
+
 def test_全书概览初审复核共享且只发送检索正文(settings):
     native = dict(PAGE, page_no=10, parse_route="native", extracted_text="原生文字页")
     scan = dict(PAGE, page_no=12, extracted_text="资质附件\n未送入的扫描正文")
@@ -1778,6 +1831,46 @@ def test_仅项目开关直接否定前提时无投标引文可过(settings, con
     model = FakeModelClient(settings, json.dumps(dict(status="pass", diff_reason=reason, evidence_refs=[])))
     result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model, tender_switches=switches)
     assert [f.level for f in result.findings] == ([] if verified else ["need_human"])
+
+
+@pytest.mark.parametrize("severity,condition,exempt", [
+    ("yellow", "若为残疾人福利性单位", True),
+    ("yellow", "监狱企业参与时", True),
+    ("yellow", "申请优先采购", True),
+    ("yellow", "投报多包时", True),
+    ("yellow", "申请可选加分时", True),
+    ("commercial", "若提供附加服务", True),
+    ("format", "若附图", True),
+    ("red", "申请优先采购", False),
+    ("yellow", "强制节能产品优先采购", False),
+    ("yellow", "进口产品优先采购", False),
+    ("yellow", "联合体投报多包", False),
+    ("yellow", "专门面向监狱企业", False),
+    ("yellow", "残疾人福利性单位预留份额", False),
+    ("commercial", "强制节能产品", False),
+    ("yellow", "非强制", False),
+    ("yellow", "若提供附加服务", False),
+    ("format", " 无前提 ", False),
+    ("format", "  ", False),
+    ("yellow", "", False),
+])
+def test_无投标引文的可选前提豁免边界(settings, severity, condition, exempt):
+    cp = dict(CP, severity=severity, structured_spec_json=dict(condition=condition, proof_required="none"))
+    model = FakeModelClient(settings, json.dumps(dict(status="pass", diff_reason="前提不适用", evidence_refs=[])))
+    result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model)
+    assert [f.level for f in result.findings] == ([] if exempt else ["need_human"])
+
+
+@pytest.mark.parametrize("status,reason,refs", [
+    ("pass", "已响应", []),
+    ("pass", "前提不适用", [dict(doc_id=str(DOC), page=2, quote="无法核实的引文")]),
+    ("need_human", "前提不适用", []),
+])
+def test_可选条件不豁免其他结论或失实引文(settings, status, reason, refs):
+    cp = dict(CP, severity="yellow", structured_spec_json=dict(condition="投报多包时"))
+    model = FakeModelClient(settings, json.dumps(dict(status=status, diff_reason=reason, evidence_refs=refs)))
+    result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model)
+    assert [f.level for f in result.findings] == ["need_human"]
 
 
 def test_全书概览缺省使用本轮页数(settings):
@@ -2511,6 +2604,19 @@ def test_长书页簇优先同页且不截断单条超限():
     selected = {str(cp["id"]): [PAGE] for cp in cps}
     assert [len(b.checkpoints) for b in plan_page_cluster_batches(cps, selected)] == [5, 3]
     assert [len(b.checkpoints) for b in plan_page_cluster_batches(cps, selected, red_batch_size=20)] == [6, 2]
+
+
+def test_批审量化黄灯仅复核有正文引文且前提适用的通过项(settings):
+    cps = [dict(cp, severity="yellow", summary="4小时内响应") for cp in _batch_cps(5)]
+    answers = iter([
+        _batch_json(_batch_row(1), _batch_row(2), _batch_row(3, evidence_refs=[]),
+                    _batch_row(4, diff_reason="前提不适用"), _batch_row(5, "gap")),
+        _batch_json(_batch_row(1), _batch_row(2)),
+    ])
+    model = FakeModelClient(settings, lambda req: next(answers))
+    result = review_checkpoint_batch(cps, [PAGE], tenant_id="t", model_client=model, red_pass_recheck=True)
+    assert result.recheck_batch_calls == 1 and result.recheck_fallback_count == 0
+    assert [cp["code"] for cp in cps if result.results[str(cp["id"])].review_trace] == ["K0", "K1"]
 
 
 def test_批审前缀与反方相同且只复核合格项(settings):
