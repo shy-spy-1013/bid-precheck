@@ -16,6 +16,8 @@ import {
 } from "../api.js";
 import {
   DRILL_NOTICE,
+  fileIcon,
+  scrollToSection,
   PREVIEW_NOTICE,
   auditActionLabel,
   bindDeadline,
@@ -29,6 +31,20 @@ import {
   runStatusBadge,
   toast,
 } from "../ui.js";
+
+const sectionIcons = {
+  files: "M3 7V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M3 9h18l-2 10a2 2 0 0 1-2 1H6a2 2 0 0 1-2-1Z",
+  extract: "M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M7 9h10M4 12h16M7 15h6",
+  check: "M9 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M9 3h6v4H9zM8 14l3 3 5-6",
+  history: "M3 5v5h5M3 10a9 9 0 1 1 1.2 7M12 7v6l3.5 2",
+  log: "M9 6h11M9 12h11M9 18h8M4 6h.3M4 12h.3M4 18h.3",
+};
+
+function sectionHeading(name, title) {
+  return `<h2 class="project-section"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="30" height="30">
+    <path d="${sectionIcons[name]}"/></svg>${esc(title)}</h2>`;
+}
 
 function renderBatchFiles(batches, purged) {
   if (!batches.length) {
@@ -47,12 +63,16 @@ function renderBatchFiles(batches, purged) {
         : `<span class="pill amber">上传中</span>`;
     const docsHtml = (b.documents || []).map((d) => `
       <div class="file-item">
-        <div>📄 ${esc(d.file_name)} <span class="muted">· ${d.page_count} 页 · ${esc(formatBeijingTime(d.uploaded_at))}</span></div>
+        <div>${fileIcon} ${esc(d.file_name)} <span class="muted">· ${d.page_count} 页 · ${esc(formatBeijingTime(d.uploaded_at))}</span></div>
         <button type="button" class="link" data-preview-doc="${esc(d.id)}" ${purged ? "disabled" : ""}>
           ${purged ? "已清理" : "预览 / 下载"}
         </button>
       </div>
     `).join("");
+    // 只有一组已封存的招标材料时，面板标题已经交代了文件类型和封存状态。
+    if (batches.length === 1 && b.batch_type === "tender_init" && b.status === "sealed" && docsHtml) {
+      return `<div class="file-list">${docsHtml}</div>`;
+    }
     return `
       <div style="margin-bottom:12px">
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
@@ -66,7 +86,7 @@ function renderBatchFiles(batches, purged) {
 
 export async function renderProjectDetailPage(root, projectId, ctx, signal = currentPageSignal()) {
   if (signal.aborted) return;
-  root.innerHTML = `<div class="muted" style="padding:40px;text-align:center">正在加载项目信息...</div>`;
+  root.innerHTML = `<div class="load-status" role="status">正在加载项目信息...</div>`;
   const [project, batches, cpSets, runs, audits, jobs] = await Promise.all([
     getProject(projectId, signal),
     listBatches(projectId, signal),
@@ -109,7 +129,7 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
       </div>`
     : `<div class="panel">
         <div class="panel-head">
-          <h2>招标文件${addendumBatches.length ? "与招标变更" : ""}</h2>
+          ${sectionHeading("files", addendumBatches.length ? "招标文件与招标变更" : "招标文件")}
           ${sealedTender ? `<span class="pill green">已封存</span>` : `<span class="pill amber">待封存</span>`}
         </div>
         ${renderBatchFiles([...tenderBatches, ...addendumBatches], purged)}
@@ -204,14 +224,15 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
 
   const runsHtml = runs.length
     ? `<div class="file-list" style="margin-top:0">${runs.map((r, idx) => `
-        <div class="file-item clickable" data-open-run="${esc(r.id)}">
+        <a class="file-item clickable" data-open-run="${esc(r.id)}"
+          href="#/projects/${esc(projectId)}/runs/${esc(r.id)}${r.status === "completed" ? "/results" : ""}">
           <div>
             <b>第 ${runs.length - idx} 轮</b> ${runStatusBadge(r)}
             ${!r.is_drill && !r.checkpoint_set_was_locked_at_submit ? `<span class="pill amber">要点表未经人工锁定</span>` : ""}
             <div class="hint">发起时间：${esc(formatBeijingTime(r.submitted_at))}</div>
           </div>
-          <span class="link" style="color:var(--primary)">查看详情 →</span>
-        </div>
+          <span class="link">查看详情 →</span>
+        </a>
       `).join("")}</div>`
     : `<div class="muted" style="padding:14px 0">还没有做过交标前检查。</div>`;
 
@@ -222,10 +243,10 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
         <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>说明</th></tr></thead>
         <tbody>${rows.map((a) => `
           <tr>
-            <td style="white-space:nowrap">${esc(formatBeijingTime(a.created_at))}</td>
-            <td style="white-space:nowrap">${esc(operator(a))}</td>
-            <td style="white-space:nowrap">${esc(auditActionLabel(a.action))}</td>
-            <td>${esc(a.reason || "—")}</td>
+            <td data-label="时间" style="white-space:nowrap">${esc(formatBeijingTime(a.created_at))}</td>
+            <td data-label="操作人" style="white-space:nowrap">${esc(operator(a))}</td>
+            <td data-label="动作" style="white-space:nowrap">${esc(auditActionLabel(a.action))}</td>
+            <td data-label="说明">${esc(a.reason || "—")}</td>
           </tr>
         `).join("")}</tbody>
       </table></div>`
@@ -243,28 +264,31 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
           ${purged ? `<span class="pill gray">已结标清理（只读）</span>` : ""}
         </div>
       </div>
-      <a href="#/projects/${esc(projectId)}/settings">项目成员与结标清理 →</a>
+      <div class="detail-shortcuts">
+        ${runs.length ? '<button type="button" id="jumpHistory" aria-controls="reviewHistory">历次检查 ↓</button>' : ""}
+        <a href="#/projects/${esc(projectId)}/settings">项目成员与结标清理 →</a>
+      </div>
     </div>
 
     ${tenderSectionHtml}
     ${!project.is_drill && sealedTender ? `<section class="panel">
-      <div class="panel-head"><h2>招标文件智能拆解</h2></div>
+      <div class="panel-head">${sectionHeading("extract", "招标文件智能拆解")}</div>
       <div id="extraction">${extractionHtml(project, activeSet, latest)}</div>
     </section>` : ""}
 
     <div class="panel" id="reviewStart">
-      <div class="panel-head"><h2>交标前检查</h2></div>
+      <div class="panel-head">${sectionHeading("check", "交标前检查")}</div>
       <div class="warn-box">${PREVIEW_NOTICE}</div>
       ${startRunHtml}
     </div>
 
-    <div class="panel">
-      <div class="panel-head"><h2>历次检查记录（${runs.length}）</h2></div>
+    <div class="panel" id="reviewHistory" tabindex="-1">
+      <div class="panel-head">${sectionHeading("history", `历次检查记录（${runs.length}）`)}</div>
       ${runsHtml}
     </div>
 
     <div class="panel">
-      <div class="panel-head"><h2>操作记录（只读）</h2>
+      <div class="panel-head">${sectionHeading("log", "操作记录（只读）")}
         <label>按操作人筛选 <select id="auditOperator"><option value="">全部操作人</option>
           ${operators.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("")}
         </select></label>
@@ -273,6 +297,12 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
       ${audits.length === 50 ? '<p class="hint">仅显示并筛选最近 50 条记录。</p>' : ""}
     </div>
   `;
+
+  root.querySelector("#jumpHistory")?.addEventListener("click", () => {
+    const history = root.querySelector("#reviewHistory");
+    history.focus({ preventScroll: true });
+    scrollToSection(history);
+  });
 
   root.querySelector("#auditOperator")?.addEventListener("change", ({ target }) => {
     root.querySelector("#auditRows").innerHTML = auditsHtml(audits.filter(a => !target.value || operator(a) === target.value));
@@ -414,7 +444,9 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
   });
 
   root.querySelectorAll("[data-open-run]").forEach((el) => {
-    el.addEventListener("click", () => {
+    el.addEventListener("click", event => {
+      if (event?.metaKey || event?.ctrlKey || event?.shiftKey || event?.altKey || event?.button) return;
+      event?.preventDefault();
       const run = runs.find(r => r.id === el.getAttribute("data-open-run"));
       if (run) location.hash = `#/projects/${projectId}/runs/${run.id}${run.status === "completed" ? "/results" : ""}`;
     });
@@ -484,7 +516,7 @@ function mountExtraction(host, root, project, batchId, set, job, signal, refresh
     for (const button of root.querySelectorAll("#btnSeedDraft, #btnSeedLocked")) button.disabled = busy;
     bindDeadline(host, project, signal, root);
     host.querySelector("#skipToReview")?.addEventListener("click", () => {
-      root.querySelector("#reviewStart").scrollIntoView({ behavior: "smooth" });
+      scrollToSection(root.querySelector("#reviewStart"));
     });
     const start = host.querySelector("#startExtraction");
     start?.addEventListener("click", () => {

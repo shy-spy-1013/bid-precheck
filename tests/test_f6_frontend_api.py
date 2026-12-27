@@ -48,7 +48,14 @@ def test_static_frontend_served_and_clean_frontline_copy():
     assert "/static/js/main.js" in root_resp.text
     assert "/static/styles.css" in root_resp.text
     assert "/static/css/app.css" in root_resp.text
+    assert "/static/css/workbench.css" in root_resp.text
+    assert "/static/js/appearance.js" in root_resp.text
     expected_assets = [
+        "/static/mark.svg",
+        "/static/review.svg",
+        "/static/css/workbench.css",
+        "/static/js/appearance.js",
+        "/static/js/motion.js",
         "/static/css/app.css",
         "/static/styles.css",
         "/static/js/main.js",

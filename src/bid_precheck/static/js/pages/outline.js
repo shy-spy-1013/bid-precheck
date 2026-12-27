@@ -3,7 +3,7 @@ import { esc, toast } from "../ui.js";
 
 export async function renderOutlinePage(root, projectId, ctx, signal = currentPageSignal()) {
   if (signal.aborted) return;
-  root.innerHTML = '<div class="muted">正在加载投标文件目录…</div>';
+  root.innerHTML = '<div class="load-status" role="status">正在加载投标文件目录…</div>';
   const [project, outline] = await Promise.all([
     getProject(projectId, signal), getProjectOutline(projectId, signal),
   ]);

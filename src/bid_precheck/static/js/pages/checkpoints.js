@@ -3,7 +3,7 @@ import {
   getDocumentPage, getDocumentUrl, getProject, listBatches, listCheckpointSets,
   listTenderExtractions, lockCheckpointSet,
 } from "../api.js";
-import { bindDeadline, checkpointSetBadge, deadlinePrompt, esc, toast } from "../ui.js";
+import { bindDeadline, checkpointSetBadge, deadlinePrompt, esc, toast, visitSource } from "../ui.js";
 
 const categories = ["报价与限价", "资格与符合性", "技术要求", "评分标准", "商务与合同", "格式与附件", "其他关键要求"];
 const severity = { red: "废标红线", yellow: "扣分提醒", commercial: "商务关注", format: "格式要求" };
@@ -26,9 +26,9 @@ function limitsHtml(set) {
     <h3>分包预算与限价</h3>
     ${lots.length ? `<div class="table-wrap"><table>
       <thead><tr><th>分包</th><th>预算金额</th><th>最高限价</th><th>异常低价线</th></tr></thead>
-      <tbody>${lots.map(lot => `<tr><td>${lot.lot_code === "DEFAULT" ? "项目整体" : esc(lot.lot_code)}</td>
-        <td>${money(lot.budget_amount)}</td><td>${money(lot.max_ceiling_price)}</td>
-        <td>${money(lot.min_abnormal_price)}</td></tr>`).join("")}</tbody></table></div>`
+      <tbody>${lots.map(lot => `<tr><td data-label="分包">${lot.lot_code === "DEFAULT" ? "项目整体" : esc(lot.lot_code)}</td>
+        <td data-label="预算金额">${money(lot.budget_amount)}</td><td data-label="最高限价">${money(lot.max_ceiling_price)}</td>
+        <td data-label="异常低价线">${money(lot.min_abnormal_price)}</td></tr>`).join("")}</tbody></table></div>`
       : '<div class="sub">暂未提取到限价信息</div>'}
     <div class="banner info quote-rules"><b>评标报价修正参考</b> · 仅供评标参考，系统判定超限时所有可能总价均逐一核对
       ${rules.length ? `<ol>${rules.map(rule => `<li>${esc(rule.text || rule)}</li>`).join("")}</ol>` : ""}
@@ -119,12 +119,12 @@ export function mountPreview(host, documents, docs, signal) {
     host.innerHTML = '<div class="sub">暂无可预览的招标文件。</div>';
     return;
   }
-  host.innerHTML = `<h2>招标原文</h2>
+  host.innerHTML = `<h2>招标原文<button type="button" class="source-back link" hidden>↑ 返回核对处</button></h2>
     <select aria-label="选择招标文件" id="sourceDoc">${options(docs)}</select>
     <div class="stage-actions"><button id="prevPage">上一页</button>
       <label>第 <input id="sourcePage" type="number" min="1"> 页</label><span id="pageCount"></span>
       <button id="nextPage">下一页</button><button class="link" id="openPdf">打开原始 PDF</button>
-    </div><div class="source-text" aria-live="polite"></div>`;
+    </div><div class="source-text" tabindex="0" role="region" aria-label="招标文件内容" aria-live="polite"></div>`;
   const find = selector => host.querySelector(selector);
   const select = find("#sourceDoc"), input = find("#sourcePage"), body = find(".source-text");
   const prev = find("#prevPage"), next = find("#nextPage");
@@ -172,15 +172,15 @@ export function mountPreview(host, documents, docs, signal) {
     }
   });
   show(documents[0].id, 1);
-  return ref => {
-    if (window.matchMedia?.("(max-width: 840px)").matches) host.scrollIntoView({ behavior: "smooth" });
+  return (ref, origin) => {
+    visitSource(host, origin);
     return show(ref.doc_id, ref.page, ref.quote);
   };
 }
 
 export async function renderCheckpointsPage(root, projectId, ctx, signal = currentPageSignal()) {
   if (signal.aborted) return;
-  root.innerHTML = '<div class="muted">正在加载要点表…</div>';
+  root.innerHTML = '<div class="load-status" role="status">正在加载要点表…</div>';
   const [project, sets, batches, jobs] = await Promise.all([
     getProject(projectId, signal), listCheckpointSets(projectId, signal),
     listBatches(projectId, signal), listTenderExtractions(projectId, signal),
@@ -309,7 +309,7 @@ export async function renderCheckpointsPage(root, projectId, ctx, signal = curre
     const cp = set.checkpoints.find(item => item.id === id);
     const patch = changes => save(() => editCheckpoint(id, { expected_version: cp.version, ...changes }, signal), true);
     switch (button.dataset.action) {
-      case "source": return preview?.(cp.source_refs_json[button.dataset.index]);
+      case "source": return preview?.(cp.source_refs_json[button.dataset.index], button);
       case "close": editing = null; draw(); break;
       case "edit": editing = id; draw(); break;
       case "confirm": return patch({ status: "locked" });

@@ -144,7 +144,7 @@ function mountComparison(host, detail, signal, save) {
       validate();
     });
     for (const button of row.querySelectorAll("[data-source]")) {
-      button.addEventListener("click", () => preview?.(sources(item)[button.dataset.source]));
+      button.addEventListener("click", () => preview?.(sources(item)[button.dataset.source], button));
     }
   }
   update();
@@ -213,7 +213,7 @@ export async function renderAddendumPage(root, projectId, ctx, signal = currentP
     clearTimeout(timer);
     if (writing) root.inert = false;
   }, { once: true });
-  root.innerHTML = '<div class="muted">正在加载招标变更…</div>';
+  root.innerHTML = '<div class="load-status" role="status">正在加载招标变更…</div>';
 
   function watch(job) {
     const host = root.querySelector("#changeProgress");

@@ -4,7 +4,7 @@ import {
 } from "../api.js";
 import {
   closeDialog, DRILL_NOTICE, esc, findingLevels, formatBeijingTime, openDialog,
-  PREVIEW_NOTICE, runStatusBadge, toast,
+  PREVIEW_NOTICE, runStatusBadge, scrollToSection, toast, visitSource,
 } from "../ui.js";
 
 const actions = {
@@ -49,12 +49,12 @@ function totals(rows) {
 
 function quoteRow(row) {
   const kind = { grand_total: "小写总价", lot_total: "分包小写总价", detail: "分项合价", subtotal: "分项小计" };
-  return `<tr><td>${sourceName(row)} · 第 ${esc(row.page_no)} 页
+  return `<tr><td data-label="出处">${sourceName(row)} · 第 ${esc(row.page_no)} 页
       ${row.row_no ? `第 ${esc(row.row_no)} 行` : ""}<br>${esc(row.item_name)}</td>
-    <td>${kind[row.row_type]} <b>${money(row.line_total)}</b>
+    <td data-label="报价金额">${kind[row.row_type]} <b>${money(row.line_total)}</b>
       ${row.unit_price != null || row.quantity != null ? `<br>单价 ${money(row.unit_price)} × 数量 ${esc(row.quantity ?? "—")}` : ""}
       ${row.amount_in_words ? `<br>大写金额原文 ${esc(row.amount_in_words)}` : ""}</td>
-    <td>${row.extract_status === "ok" ? "已读取" : `<span class="pill failed">${row.extract_status === "low_confidence" ? "读取存疑" : "读取失败"}</span>`}</td></tr>`;
+    <td data-label="读取情况">${row.extract_status === "ok" ? "已读取" : `<span class="pill failed">${row.extract_status === "low_confidence" ? "读取存疑" : "读取失败"}</span>`}</td></tr>`;
 }
 
 function quoteCard({ lot_limits = [], quote_items = [], findings, checkpoint_set, project }) {
@@ -118,13 +118,13 @@ function mountViewer(host, data, signal, state) {
       <button disabled>打开原始 PDF</button>`;
     return {};
   }
-  host.innerHTML = `<h2>投标文件原文</h2>
+  host.innerHTML = `<h2>投标文件原文<button type="button" class="source-back link" hidden>↑ 返回问题</button></h2>
     <select aria-label="选择投标文件" id="sourceDoc">${docOptions(docs)}</select>
     <div class="stage-actions"><button id="prevPage">上一页</button>
       <label>第 <input id="sourcePage" type="number" min="1"> 页</label><span id="pageCount"></span>
       <button id="nextPage">下一页</button><button class="link" id="openPdf">打开原始 PDF</button></div>
     <div id="scanNotice" class="warn-box" hidden>此页为扫描图片页，仅定位到页码</div>
-    <div class="source-text" aria-live="polite"></div>`;
+    <div class="source-text" tabindex="0" role="region" aria-label="投标文件内容" aria-live="polite"></div>`;
   const find = key => host.querySelector(key);
   const file = find("#sourceDoc"), page = find("#sourcePage"), body = find(".source-text");
   let ticket = 0, viewing = false;
@@ -185,8 +185,9 @@ function mountViewer(host, data, signal, state) {
   if (validPage(saved, state.currentViewerPage)) show(saved.id, state.currentViewerPage);
   else show(docs[0].id, 1);
   return {
-    jump(ref) {
-      host.scrollIntoView?.({ block: "nearest" });
+    jump(ref, origin) {
+      if (window.matchMedia?.("(max-width: 840px)")?.matches) visitSource(host, origin);
+      else host.scrollIntoView?.({ block: "nearest" });
       return show(ref.bid_doc_id, ref.bid_page, ref.bbox_json);
     },
     current: () => viewing ? { bid_doc_id: state.currentViewerDocId, bid_page: state.currentViewerPage } : null,
@@ -345,7 +346,7 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
   async function load() {
     if (signal.aborted) return;
     closeDialog();
-    root.innerHTML = '<p class="muted">正在加载检查结果…</p>';
+    root.innerHTML = '<p class="load-status" role="status">正在加载检查结果…</p>';
     try {
       const data = await getReviewRunResults(runId, signal);
       if (signal.aborted) return;
@@ -400,7 +401,7 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
           ${!purged && run.cost_cny != null ? `<span>本轮费用 ${money(run.cost_cny)}</span>` : ""}</div>
         <p class="sub">${PREVIEW_NOTICE}</p>
         <div class="stage-actions">${Object.entries(levels).map(([key, [label, color]]) =>
-          `<button class="pill ${color}" data-level="${key}" aria-pressed="${state.level === key}">${label} ${counts[key]}</button>`).join("")}
+          `<button class="pill ${counts[key] === 0 ? "gray" : color}" data-level="${key}" aria-pressed="${state.level === key}">${label} ${counts[key]}</button>`).join("")}
           <label>处理状态 <select id="handling"><option value="all">全部</option><option value="open">待处理</option>
             <option value="handled">已处理</option></select></label>
           <button class="link" id="showFindings">跳到问题清单 ↓</button></div>
@@ -412,7 +413,7 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
 
     const viewer = mountViewer(find("#bidViewer"), data, signal, state);
     const list = find("#findings"), status = find("#handling");
-    find("#showFindings")?.addEventListener("click", () => find("#findingPanel").scrollIntoView());
+    find("#showFindings")?.addEventListener("click", () => scrollToSection(find("#findingPanel")));
     let editing = null;
     function filter() {
       const matches = findings.filter(f => (state.level === "all" || levelOf(f) === state.level) &&
@@ -436,7 +437,7 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
       const button = target.closest("button");
       if (!button || button.dataset.ref != null) {
         const ref = f.evidence_refs_json?.[Number(button?.dataset.ref || 0)];
-        if (ref && !purged) return viewer.jump?.(ref);
+        if (ref && !purged) return viewer.jump?.(ref, button || card.querySelector("[data-ref]"));
       } else if (writable && button.dataset.edit != null) {
         editing = editing === f.id ? null : f.id;
         filter();

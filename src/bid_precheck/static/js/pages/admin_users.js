@@ -85,11 +85,11 @@ const createForm = `<section class="panel">
 function userRow(user, index, self) {
   const admin = user.is_tenant_admin, active = user.status === "active";
   return `<tr>
-    <td>${esc(user.display_name)} ${self ? '<span class="pill blue">我</span>' : ""}</td>
-    <td>${esc(user.email || "—")}</td><td>${esc(user.department || "—")}</td>
-    <td>${admin ? '<span class="pill blue">企业管理员</span>' : '<span class="pill gray">普通成员</span>'}</td>
-    <td>${active ? '<span class="pill green">在职</span>' : '<span class="pill gray">已停用</span>'}</td>
-    <td>
+    <td data-label="姓名">${esc(user.display_name)} ${self ? '<span class="pill blue">我</span>' : ""}</td>
+    <td data-label="邮箱">${esc(user.email || "—")}</td><td data-label="部门">${esc(user.department || "—")}</td>
+    <td data-label="角色">${admin ? '<span class="pill blue">企业管理员</span>' : '<span class="pill gray">普通成员</span>'}</td>
+    <td data-label="状态">${active ? '<span class="pill green">在职</span>' : '<span class="pill gray">已停用</span>'}</td>
+    <td data-label="操作">
       <button class="link" data-user="${index}" data-action="role">${admin ? "转为普通成员" : "设为管理员"}</button>
       <button class="link" data-user="${index}" data-action="status"${self ? ' disabled title="不能停用当前登录账号"' : ""}>${active ? "停用" : "重新启用"}</button>
       <button class="link" data-user="${index}" data-action="reset">重置密码</button>
@@ -121,7 +121,7 @@ export async function renderAdminUsersPage(root, ctx, signal = currentPageSignal
 
   async function refresh() {
     const request = ++revision;
-    list.innerHTML = '<p class="muted">正在加载成员列表…</p>';
+    list.innerHTML = '<p class="load-status" role="status">正在加载成员列表…</p>';
     let users;
     try {
       users = await listAdminUsers(signal);

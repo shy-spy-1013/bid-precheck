@@ -23,10 +23,10 @@ function membersPanel(members, candidates, admin) {
     <div class="table-wrap"><table>
       <thead><tr><th>姓名</th><th>部门 / 邮箱</th><th>角色</th>${admin ? "<th>操作</th>" : ""}</tr></thead>
       <tbody>${members.map((m, index) =>
-        `<tr><td>${esc(m.display_name)}</td><td>${contact(m)}</td>
-          ${admin ? `<td><select aria-label="${esc(m.display_name)}的角色" data-role="${index}">${roleOptions(m.role)}</select></td>
-            <td><button class="danger" data-remove="${index}">移出成员</button></td>`
-          : `<td>${esc(roleLabel(m.role))}</td>`}</tr>`).join("")}</tbody>
+        `<tr><td data-label="姓名">${esc(m.display_name)}</td><td data-label="联系方式">${contact(m)}</td>
+          ${admin ? `<td data-label="角色"><select aria-label="${esc(m.display_name)}的角色" data-role="${index}">${roleOptions(m.role)}</select></td>
+            <td data-label="操作"><button class="danger" data-remove="${index}">移出成员</button></td>`
+          : `<td data-label="角色">${esc(roleLabel(m.role))}</td>`}</tr>`).join("")}</tbody>
     </table></div><div id="memberError" role="alert"></div></section>`;
 }
 
@@ -50,7 +50,7 @@ function purgePanel(project, result) {
 
 export async function renderProjectSettingsPage(root, projectId, ctx, signal = currentPageSignal()) {
   if (signal.aborted) return;
-  root.innerHTML = '<p class="muted">正在加载项目成员…</p>';
+  root.innerHTML = '<p class="load-status" role="status">正在加载项目成员…</p>';
   const [project, members] = await Promise.all([getProject(projectId, signal), listProjectMembers(projectId, signal)]);
   if (signal.aborted) return;
   if (project.id !== projectId) throw new Error("项目信息不符，请返回项目重新选择");

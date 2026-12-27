@@ -1,5 +1,5 @@
 import { createBatch, createProject } from "../api.js";
-import { DRILL_NOTICE, esc, mountPdfUploader, toast } from "../ui.js";
+import { DRILL_NOTICE, fileIcon, esc, mountPdfUploader, toast } from "../ui.js";
 
 function toBeijingIso(localValue) {
   const v = (localValue || "").trim();
@@ -17,14 +17,15 @@ export async function renderNewProjectPage(root) {
     const totalPages = docs.reduce((sum, d) => sum + (d.page_count || 0), 0);
     root.innerHTML = `
       <div class="crumb"><a href="#/projects">我的投标项目</a> / ${esc(projectName)} / 上传完成</div>
-      <div class="panel" style="max-width:760px">
-        <h2>招标文件已上传并封存</h2>
+      <div class="panel uploaded-panel">
+        <h2><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>招标文件已上传并封存</h2>
         <div class="banner info" style="margin-top:12px">
           已保存 <b>${docs.length}</b> 份招标文件（共 <b>${totalPages}</b> 页），文件清单已封存。
           <br>进入项目工作台即可拆解招标文件，核对要点表并导出投标文件目录。
         </div>
         <div class="file-list">
-          ${docs.map((d) => `<div class="file-item"><span>📄 ${esc(d.file_name)} <span class="muted">· ${d.page_count} 页</span></span><span class="pill green">已保存</span></div>`).join("")}
+          ${docs.map((d) => `<div class="file-item"><span>${fileIcon} ${esc(d.file_name)} <span class="muted">· ${d.page_count} 页</span></span><span class="pill green">已保存</span></div>`).join("")}
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px">
           <button type="button" id="btnBackProjects">返回项目列表</button>
@@ -48,7 +49,7 @@ export async function renderNewProjectPage(root) {
         <div class="sub">先填项目信息并上传招标文件 PDF；确认封存后进入项目工作台。</div>
       </div>
     </div>
-    <div class="panel" style="max-width:780px">
+    <div class="panel">
       <div class="grid2">
         <div class="form-row">
           <label class="lbl" for="npName">项目名称（必填）</label>
@@ -116,7 +117,7 @@ export async function renderNewDrillPage(root) {
         <div class="sub">演练项目建好后不能转为正式项目；要转正式，只能重新新建。</div>
       </div>
     </div>
-    <div class="panel" style="max-width:740px">
+    <div class="panel">
       <div class="form-row">
         <label class="lbl" for="ndName">演练项目名称（必填）</label>
         <input id="ndName" style="width:100%" maxlength="200" placeholder="例如：政务云扩容练习">

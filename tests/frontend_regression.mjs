@@ -4,7 +4,7 @@ import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { beginPage, exportOutlineFile } from "../src/bid_precheck/static/js/api.js";
 import { renderAddendumPage } from "../src/bid_precheck/static/js/pages/addendum.js";
-import { deadlineCountdown, findingsSummaryPills, mountPdfUploader } from "../src/bid_precheck/static/js/ui.js";
+import { deadlineCountdown, findingsSummaryPills, mountPdfUploader, visitSource } from "../src/bid_precheck/static/js/ui.js";
 import { renderRunProgressPage } from "../src/bid_precheck/static/js/pages/run_progress.js";
 import { renderProjectDetailPage } from "../src/bid_precheck/static/js/pages/project_detail.js";
 import { renderCheckpointsPage } from "../src/bid_precheck/static/js/pages/checkpoints.js";
@@ -1549,4 +1549,40 @@ test("切换身份后迟到的管理写请求返回 401 不影响新会话", asy
   assert.match(f.top.innerHTML, /value="b" selected[\s\S]*退出登录/);
   assert.doesNotMatch(f.top.innerHTML, /企业账号管理/);
   assert.doesNotMatch(f.root.innerHTML, /loginForm/);
+});
+
+test("项目摘要里的零项保持可读，只有实际问题使用警示色", () => {
+  const html = findingsSummaryPills({ red: 1, yellow: 0, need_human: 2, check_failed: 0 });
+  assert.match(html, /pill red">废标风险 1/);
+  assert.match(html, /pill gray">扣分提醒 0/);
+  assert.match(html, /pill gray">系统未完成检查 0/);
+});
+
+test("窄屏原文可回到触发按钮，减少动态效果时立即定位", () => {
+  const last = window.matchMedia;
+  const visits = [];
+  const anchor = id => ({
+    isConnected: true, hidden: true,
+    focus({ preventScroll }) { visits.push([id, preventScroll]); },
+    scrollIntoView({ behavior, block }) { visits.push([id, behavior, block]); },
+  });
+  const host = anchor("原文"), origin = anchor("原项"), back = anchor("返回");
+  host.querySelector = selector => selector === ".source-back" ? back : null;
+  try {
+    window.matchMedia = () => ({ matches: false });
+    visitSource(host, origin);
+    assert.deepEqual(visits, []);
+    window.matchMedia = () => ({ matches: true });
+    visitSource(host, origin);
+    assert.equal(back.hidden, false);
+    back.onclick();
+    assert.equal(back.hidden, true);
+    assert.deepEqual(visits, [
+      ["返回", true], ["原文", "instant", "start"],
+      ["原项", true], ["原项", "instant", "center"],
+    ]);
+  } finally {
+    if (last) window.matchMedia = last;
+    else delete window.matchMedia;
+  }
 });

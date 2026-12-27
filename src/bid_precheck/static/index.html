@@ -4,18 +4,33 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>招标合规预审工作台</title>
+  <link rel="icon" href="/static/mark.svg">
+  <script src="/static/js/appearance.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
   <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/workbench.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand" id="brandHome" tabindex="0">招标合规预审工作台</div>
+    <a class="brand" id="brandHome" href="#/projects"><img src="/static/mark.svg" width="34" height="34" alt="">招标合规预审工作台</a>
     <span class="proto-tag" id="devBadge" style="display:none">开发模式</span>
     <div class="spacer"></div>
+    <button class="theme-key" id="themeKey" type="button" aria-label="切换主题">
+      <svg width="19" height="19" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" viewBox="0 0 24 24" aria-hidden="true">
+        <path class="night" d="M20.6 13.6A9 9 0 0 1 10.4 3.4a9 9 0 1 0 10.2 10.2Z"/>
+        <g class="day"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></g>
+      </svg>
+    </button>
+    <button class="account-key" id="accountKey" type="button" aria-label="账号与设置" aria-controls="identityBar" aria-expanded="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+        <circle cx="12" cy="8" r="3.5"/><path d="M4.5 20v-1c0-3 3-5 7.5-5s7.5 2 7.5 5v1"/>
+      </svg>
+    </button>
     <div id="identityBar" class="user-switch"></div>
   </header>
-  <main id="app"><div class="muted" style="padding:40px;text-align:center">正在加载...</div></main>
+  <main id="app" tabindex="-1"><div class="load-status" role="status">正在加载…</div></main>
   <div id="layer"></div>
+  <div id="notices" role="status" aria-live="polite"></div>
   <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

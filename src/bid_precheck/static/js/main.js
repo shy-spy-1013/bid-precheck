@@ -14,6 +14,8 @@ import { renderRunResultsPage } from "./pages/run_results.js";
 import { renderProjectSettingsPage } from "./pages/project_settings.js";
 import { closeDialog, esc, toast } from "./ui.js";
 
+import { dissolve, revealPage } from "./motion.js";
+
 const ctx = {
   me: null,
   devMode: false,
@@ -58,7 +60,7 @@ function renderTopbar() {
   }
   if (!bar) return;
 
-  let identity = '<span class="muted">未登录</span>';
+  let identity = "";
   if (ctx.devMode) {
     const curKey = ctx.identities.find(i => i.user_id === ctx.me?.user_id)?.key;
     const opts = ctx.identities.map(i =>
@@ -68,7 +70,7 @@ function renderTopbar() {
       <select id="devIdentitySelect"><option value="">${ctx.me && !curKey
         ? esc(ctx.me.tenant_name + " · " + ctx.me.display_name) : "选择测试身份"}</option>${opts}</select>`;
   } else if (ctx.me) {
-    identity = `<span>${esc(ctx.me.tenant_name)} · ${esc(ctx.me.display_name)}</span>`;
+    identity = `<span class="identity-name">${esc(ctx.me.tenant_name)} · ${esc(ctx.me.display_name)}</span>`;
   }
   bar.innerHTML = identity + (ctx.me ? `
     ${ctx.me.is_tenant_admin ? '<a href="#/admin/users">企业账号管理</a>' : ""}
@@ -164,11 +166,17 @@ function renderUnauthenticated(root, signal) {
       ).join("")}</div>
       <details><summary>使用邮箱和密码登录</summary>${formHtml}</details>
     </section>` : `
-    <section class="panel login-panel">
-      <h1>登录投标工作台</h1>
-      <div class="sub">请使用企业分配的账号登录</div>
-      ${formHtml}
-    </section>`;
+    <div class="login-layout">
+      <div class="blueprint" aria-hidden="true">
+        <img src="/static/review.svg" alt="" width="540" height="440">
+        <div class="blueprint-legend"><span>拆解招标文件</span><i></i><span>核对要点</span><i></i><span>交标前检查</span></div>
+      </div>
+      <section class="login-panel">
+        <h1>登录投标工作台</h1>
+        <div class="sub">请使用企业分配的账号登录</div>
+        ${formHtml}
+      </section>
+    </div>`;
   root.querySelectorAll("[data-pick-identity]").forEach(btn => {
     btn.addEventListener("click", () => handleSwitchIdentity(btn.dataset.pickIdentity));
   });
@@ -197,6 +205,7 @@ function renderUnauthenticated(root, signal) {
       switching = button.disabled = false;
       button.textContent = "登录";
     }
+    dissolve(button);
     form.reset();
     renderTopbar();
     return goToProjects();
@@ -257,23 +266,17 @@ async function route() {
       <div class="crumb"><a href="#/projects">返回我的投标项目</a></div>
       <div class="err-box">${esc(err.detail || err.message || "页面加载失败")}</div>
     `;
+  } finally {
+    if (!signal.aborted) revealPage(root);
   }
 }
 
 async function init() {
-  const brand = document.getElementById("brandHome");
-  if (brand) {
-    brand.addEventListener("click", () => {
-      location.hash = "#/projects";
-    });
-    brand.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") location.hash = "#/projects";
-    });
-  }
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeDialog();
   });
   window.addEventListener("hashchange", () => {
+    window.scrollTo?.({ top: 0, behavior: "instant" });
     route();
   });
 

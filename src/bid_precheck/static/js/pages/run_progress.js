@@ -8,6 +8,7 @@ import {
 } from "../api.js";
 import {
   DRILL_NOTICE,
+  fileIcon,
   PREVIEW_NOTICE,
   closeDialog,
   esc,
@@ -43,7 +44,7 @@ function renderFailedPagesBox(failedPages) {
 }
 
 export async function renderRunProgressPage(root, projectId, runId, signal) {
-  root.innerHTML = `<div class="muted" style="padding:40px;text-align:center">正在加载检查进度...</div>`;
+  root.innerHTML = `<div class="load-status" role="status">正在加载检查进度...</div>`;
   let timerId = null;
   let previewRequest = 0;
   signal.addEventListener("abort", () => clearTimeout(timerId), { once: true });
@@ -58,11 +59,20 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
   let previewPage = null;
   let lastRun = null;
 
+  function updateProgress(panel, key, text, amount) {
+    const note = panel.querySelector(`#${key}Note`);
+    const track = panel.querySelector(`#${key}Progress`);
+    if (note.innerHTML !== text) note.innerHTML = text;
+    track.setAttribute("aria-valuenow", String(amount));
+    track.firstElementChild.style.width = amount + "%";
+  }
+
   function renderRun(run) {
     if (signal.aborted) return;
     if (run.project_id !== projectId || run.id !== runId || project.id !== projectId) {
       throw new Error("这条检查记录与当前项目不符，请返回项目重新选择");
     }
+    const previous = lastRun;
     lastRun = run;
     const bidBatch = batches.find((b) => b.id === run.bid_batch_id);
     const docs = bidBatch ? bidBatch.documents || [] : [];
@@ -84,8 +94,26 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
 
     let bodyHtml = "";
     if (isActive) {
+      const pageNote = `<span>读取投标文件：<b>${pages.done}</b> / ${pages.total} 页</span>
+        <span class="sub">正常读取 ${pages.ok} 页
+          ${pages.fast_fail ? ` · <span style="color:var(--red)">无法读取 ${pages.fast_fail} 页</span>` : ""}</span>`;
+      const checkNote = `<span>要点检查：<b>${cps.done}</b> / ${cps.total} 条</span>
+        <span class="sub">报价检查：${esc(quotesStatusLabel(run.quotes?.status || "not_queued"))}</span>`;
+      const failed = renderFailedPagesBox(pages.failed_pages);
+
+      // 同一阶段的轮询只替换读数。保留按钮焦点和进度条节点，不重播边框与入场动画。
+      const panel = root.querySelector(".checking-panel");
+      if (panel && previous && previous.status === run.status &&
+          Boolean(previous.cancel_requested_at) === cancelling &&
+          previous.page_history_unavailable === run.page_history_unavailable) {
+        updateProgress(panel, "page", pageNote, pagePct);
+        updateProgress(panel, "check", checkNote, cpPct);
+        const errors = panel.querySelector("#failedPages");
+        if (errors.innerHTML !== failed) errors.innerHTML = failed;
+        return;
+      }
       bodyHtml = `
-        <div class="panel" style="max-width:860px">
+        <div class="panel checking-panel">
           <div class="panel-head">
             <h2>${cancelling ? "正在取消本轮检查..." : "交标前检查进行中"}</h2>
             ${runStatusBadge(run)}
@@ -94,26 +122,20 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
             发起时间：${esc(formatBeijingTime(run.submitted_at))} · 检查文件：${esc(docNames)}
           </div>
 
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-            <span>读取投标文件：<b>${pages.done}</b> / ${pages.total} 页</span>
-            <span class="sub" style="font-size:12px">
-              正常读取 ${pages.ok} 页
-              ${pages.fast_fail ? ` · <span style="color:var(--red)">无法读取 ${pages.fast_fail} 页</span>` : ""}
-            </span>
+          <div class="progress-note" id="pageNote">${pageNote}</div>
+          <div class="bar" id="pageProgress" role="progressbar" aria-label="读取投标文件" aria-valuenow="${pagePct}">
+            <div style="width:${pagePct}%"></div>
           </div>
-          <div class="bar"><div style="width:${pagePct}%"></div></div>
-
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px">
-            <span>要点检查：<b>${cps.done}</b> / ${cps.total} 条</span>
-            <span class="sub" style="font-size:12px">报价检查：${esc(quotesStatusLabel(run.quotes?.status || "not_queued"))}</span>
+          <div class="progress-note" id="checkNote">${checkNote}</div>
+          <div class="bar" id="checkProgress" role="progressbar" aria-label="要点检查" aria-valuenow="${cpPct}">
+            <div style="width:${cpPct}%"></div>
           </div>
-          <div class="bar"><div style="width:${cpPct}%"></div></div>
 
           <div class="hint" style="margin-top:10px">
             可以离开此页面去查看其他项目，后台任务会继续执行并保留进度。
           </div>
 
-          ${renderFailedPagesBox(pages.failed_pages)}
+          <div id="failedPages">${failed}</div>
 
           <div style="display:flex;justify-content:space-between;margin-top:20px">
             <button type="button" class="danger" id="btnCancelRun" ${cancelling ? "disabled" : ""}>
@@ -125,7 +147,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
       `;
     } else if (run.status === "cancelled") {
       bodyHtml = `
-        <div class="panel" style="max-width:860px">
+        <div class="panel">
           <div class="panel-head"><h2>本轮检查已取消</h2>${runStatusBadge(run)}</div>
           <div class="warn-box">
             检查没有做完，已检查的部分不作为正式结果保留。
@@ -138,7 +160,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
       `;
     } else if (run.status === "failed") {
       bodyHtml = `
-        <div class="panel" style="max-width:860px">
+        <div class="panel">
           <div class="panel-head"><h2>本轮检查异常中断</h2>${runStatusBadge(run)}</div>
           <div class="err-box">本轮文件或要点未能完整读取，请核对文件和要点表后重新发起。</div>
           ${renderFailedPagesBox(pages.failed_pages)}
@@ -162,10 +184,10 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
                 : `<span class="pill failed">无法读取</span>`;
               return `
                 <tr>
-                  <td style="white-space:nowrap">第 ${pg.page_no} 页</td>
-                  <td>${stPill}</td>
-                  <td>${esc(pg.error_message || "正常")}</td>
-                  <td style="white-space:nowrap">
+                  <td data-label="页码" style="white-space:nowrap">第 ${pg.page_no} 页</td>
+                  <td data-label="读取状态">${stPill}</td>
+                  <td data-label="说明">${esc(pg.error_message || "正常")}</td>
+                  <td data-label="操作" style="white-space:nowrap">
                     ${pg.parse_status === "ok" ? `<button type="button" class="link" data-view-page="${esc(d.id)}:${pg.page_no}">查看文字</button>` : "—"}
                   </td>
                 </tr>
@@ -193,7 +215,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
         return `
           <div style="margin-top:10px;border:1px solid var(--line);border-radius:6px;padding:12px">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-              <span>📄 <b>${esc(d.file_name)}</b> <span class="muted">· 共 ${d.page_count} 页</span></span>
+              <span>${fileIcon} <b>${esc(d.file_name)}</b> <span class="muted">· 共 ${d.page_count} 页</span></span>
               <button type="button" data-toggle-doc="${esc(d.id)}">${isOpen ? "收起逐页明细" : "查看逐页读取明细"}</button>
             </div>
             ${detailHtml}
@@ -202,7 +224,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
       }).join("");
 
       bodyHtml = `
-        <div class="panel" style="max-width:940px">
+        <div class="panel run-complete">
           <div class="panel-head">
             <h2>本轮检查结果</h2>
             ${runStatusBadge(run)}
@@ -222,7 +244,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
             ${renderFailedPagesBox(pages.failed_pages)}`}
         </div>
 
-        <div class="panel" style="max-width:940px">
+        <div class="panel run-complete">
           <div class="panel-head"><h2>逐页读取明细</h2></div>
           ${run.page_history_unavailable ? "当时的逐页记录不可用" : project.purged_at ? "原文件已清理" : docsInspectionHtml || "暂无文件记录"}
           <div style="display:flex;justify-content:flex-end;margin-top:16px">
@@ -272,7 +294,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
           if (signal.aborted) return;
           closeDialog();
           toast("已申请取消检查");
-          renderRun({ ...run, ...updated });
+          renderRun({ ...lastRun, ...updated });
         } catch (err) {
           if (signal.aborted) return;
           closeDialog();

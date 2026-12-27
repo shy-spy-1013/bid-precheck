@@ -1,7 +1,34 @@
 import { confirmBidDeadline, deleteDocument, sealBatch, uploadDocument } from "./api.js";
 
+import { dissolve } from "./motion.js";
+
 export const DRILL_NOTICE = "演练结果，不构成正式预审，系统不承担漏报责任";
 export const PREVIEW_NOTICE = "系统可辅助核对要点与报价，检查范围取决于服务配置和文件读取情况。结果仅供参考，正式交标前请人工复核签字。";
+
+export const fileIcon = `<svg class="file-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+  <path d="M5 4a2 2 0 0 1 2-2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z"/><path d="M13 2v6h6M9 12h6M9 16h4"/></svg>`;
+
+export function scrollToSection(node, block = "start") {
+  const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  node?.scrollIntoView?.({ behavior: reduce ? "instant" : "smooth", block });
+}
+
+// 窄屏下原文在清单后面，读完可直接回到刚才核对的那一项。
+export function visitSource(host, origin) {
+  if (!window.matchMedia?.("(max-width: 840px)")?.matches) return;
+  const back = host.querySelector(".source-back");
+  if (back && origin) {
+    back.hidden = false;
+    back.onclick = () => {
+      back.hidden = true;
+      const target = origin.isConnected ? origin : document.getElementById("app");
+      target?.focus({ preventScroll: true });
+      scrollToSection(target, "center");
+    };
+    back.focus({ preventScroll: true });
+  }
+  scrollToSection(host);
+}
 
 export function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -17,13 +44,20 @@ export function toast(msg) {
   const el = document.createElement("div");
   el.className = "toast";
   el.textContent = msg;
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  (document.getElementById("notices") || document.body).appendChild(el);
+  setTimeout(() => el.remove(), 3500);
 }
+
+let previousFocus;
 
 export function closeDialog() {
   const layer = document.getElementById("layer");
   if (layer) layer.innerHTML = "";
+  if (previousFocus) {
+    document.querySelectorAll(".topbar, #app").forEach(el => { el.inert = false; });
+    if (previousFocus.isConnected) previousFocus.focus({ preventScroll: true });
+    previousFocus = undefined;
+  }
 }
 
 export function openDialog(html) {
@@ -31,6 +65,31 @@ export function openDialog(html) {
   if (!layer) return;
   layer.innerHTML = `<div class="mask" id="dialogMask"><div class="dialog">${html}</div></div>`;
   const mask = document.getElementById("dialogMask");
+  const frame = mask.querySelector(".dialog");
+  if (frame) {
+    previousFocus ??= document.activeElement;
+    const form = frame.querySelector('[role="dialog"]');
+    if (!form) {
+      frame.setAttribute("role", "dialog");
+      frame.setAttribute("aria-label", frame.querySelector("h2, h3")?.textContent || "操作确认");
+    }
+    (form || frame).setAttribute("aria-modal", "true");
+    frame.tabIndex = -1;
+    document.querySelectorAll(".topbar, #app").forEach(el => { el.inert = true; });
+    const fields = () => Array.from(frame.querySelectorAll("input, textarea, select, button, a[href], summary"))
+      .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+    (fields()[0] || frame).focus({ preventScroll: true });
+    mask.addEventListener("keydown", event => {
+      if (event.key !== "Tab") return;
+      const items = fields();
+      const first = items[0], last = items.at(-1);
+      if (!items.length || !items.includes(document.activeElement) ||
+          document.activeElement === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        ((event.shiftKey ? last : first) || frame).focus();
+      }
+    });
+  }
   mask.addEventListener("click", (ev) => {
     if (ev.target === mask) closeDialog();
   });
@@ -110,7 +169,7 @@ export function findingsSummaryPills(summary) {
   const levels = Object.entries(findingLevels);
   if (levels.every(([key]) => summary[key] === 0)) return '<span class="pill green">未发现问题</span>';
   return levels.map(([key, [label, color]]) =>
-    `<span class="pill ${color}">${label} ${esc(summary[key] ?? 0)}</span>`).join(" ");
+    `<span class="pill ${summary[key] === 0 ? "gray" : color}">${label} ${esc(summary[key] ?? 0)}</span>`).join(" ");
 }
 
 export function auditActionLabel(action) {
@@ -179,7 +238,10 @@ export function mountPdfUploader(container, opts) {
             entry.pct = pct;
             const bar = container.querySelector(`[data-bar="${entry.localId}"]`);
             const pctText = container.querySelector(`[data-pct="${entry.localId}"]`);
-            if (bar) bar.style.width = `${pct}%`;
+            if (bar) {
+              bar.style.width = `${pct}%`;
+              bar.parentElement?.setAttribute("aria-valuenow", String(pct));
+            }
             if (pctText) pctText.textContent = `${pct}%`;
           });
           entry.status = "done";
@@ -243,6 +305,7 @@ export function mountPdfUploader(container, opts) {
     renderWidget();
     try {
       await sealBatch(state.batchId);
+      dissolve(container.querySelector('[data-seal="1"]'));
       state.sealed = true;
       renderWidget();
       if (opts.onSealed) {
@@ -264,10 +327,10 @@ export function mountPdfUploader(container, opts) {
       if (item.status === "uploading") {
         return `
           <div class="file-item">
-            <div>📄 ${esc(item.name)} <span class="muted">· ${formatBytes(item.size)}</span></div>
+            <div>${fileIcon} ${esc(item.name)} <span class="muted">· ${formatBytes(item.size)}</span></div>
             <span class="pill blue" data-pct="${item.localId}">${item.pct}%</span>
             <div class="upload-progress">
-              <div class="bar"><div data-bar="${item.localId}" style="width:${item.pct}%"></div></div>
+              <div class="bar" role="progressbar" aria-label="上传进度" aria-valuenow="${item.pct}"><div data-bar="${item.localId}" style="width:${item.pct}%"></div></div>
             </div>
           </div>`;
       }
@@ -275,7 +338,7 @@ export function mountPdfUploader(container, opts) {
         return `
           <div class="file-item">
             <div>
-              <div>📄 ${esc(item.name)} <span class="pill red">未上传</span></div>
+              <div>${fileIcon} ${esc(item.name)} <span class="pill red">未上传</span></div>
               <div class="hint" style="color:var(--red)">${esc(item.error)}</div>
             </div>
             <button type="button" class="link" data-remove="${item.localId}">移除</button>
@@ -283,13 +346,16 @@ export function mountPdfUploader(container, opts) {
       }
       return `
         <div class="file-item">
-          <div>📄 ${esc(item.name)} <span class="muted">· ${item.doc.page_count} 页 · 已保存</span></div>
+          <div>${fileIcon} ${esc(item.name)} <span class="muted">· ${item.doc.page_count} 页 · 已保存</span></div>
           ${state.sealed ? `<span class="pill green">已锁定清单</span>` : `<button type="button" class="link danger" data-remove="${item.localId}" ${state.busy ? "disabled" : ""}>删除</button>`}
         </div>`;
     }).join("");
 
     container.innerHTML = `
-      <div class="dropzone" data-drop="1">
+      <div class="dropzone" data-drop="1" aria-busy="${state.busy}">
+        <svg class="upload-symbol" width="34" height="34" viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 19v5q0 3 3 3h18q3 0 3-3v-5"/><path d="M16 20V4m-6 6 6-6 6 6"/>
+        </svg>
         把 PDF 文件拖到这里，或
         <button type="button" class="link" data-pick="1" ${state.busy || state.sealed ? "disabled" : ""}>选择 PDF 文件</button>
         <input type="file" accept=".pdf,application/pdf" multiple data-input="1" style="display:none">

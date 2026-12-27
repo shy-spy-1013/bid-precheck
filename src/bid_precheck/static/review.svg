@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 440" fill="none">
+  <defs>
+    <linearGradient id="page" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#fff"/><stop offset=".58" stop-color="#eff6ff"/><stop offset="1" stop-color="#c0d8ff"/>
+    </linearGradient>
+    <linearGradient id="base" x1="0" x2=".95" y1="0" y2="1">
+      <stop stop-color="#96C6FF"/><stop offset=".5" stop-color="#568DFF"/><stop offset=".86" stop-color="#3459D6"/><stop offset="1" stop-color="#2441AB"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" x2="1">
+      <stop stop-color="#719cfb" stop-opacity="0"/><stop offset=".24" stop-color="#acfaff"/><stop offset=".72" stop-color="#fff"/><stop offset="1" stop-color="#7ab3ff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="lens" cx=".28" cy=".22" r=".9">
+      <stop stop-color="#a4ecff"/><stop offset=".35" stop-color="#468eff"/><stop offset=".82" stop-color="#2254d7"/><stop offset="1" stop-color="#91cdff"/>
+    </radialGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="goo" x="-50%" y="-80%" width="200%" height="260%">
+      <feGaussianBlur stdDeviation="4"/>
+      <feColorMatrix values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 21 -9"/>
+    </filter>
+    <path id="sheet" d="M89 200q-13-8 0-16l207-112q10-5 21 1l134 76q12 7 0 14L242 282q-10 6-21 0Z"/>
+    <g id="plus" stroke="#88a9ff" stroke-width="1.5"><path d="M-5 0H5M0 -5V5"/></g>
+  </defs>
+  <style>
+    @media(prefers-reduced-motion:no-preference) {
+      .document{animation:unfold .95s cubic-bezier(.22,1,.32,1) both}
+      .proof{animation:stamp .8s .18s cubic-bezier(.25,.85,.26,1.18) both;transform-origin:367px 229px}
+      .ink{animation:join 2.5s .18s ease-in-out 2 alternate}
+      .scan{animation:read 2.2s .25s ease-in-out 2 both}
+      @keyframes unfold{from{transform:translateY(59px);opacity:.2}}
+      @keyframes stamp{from{transform:scale(.55) translateY(-24px);opacity:0}}
+      @keyframes join{0%,100%{transform:translateX(-13px)}50%{transform:translateX(-65px)}}
+      @keyframes read{0%{transform:translate(74px,-38px);opacity:0}35%,75%{opacity:1}100%{transform:translate(-73px,39px);opacity:0}}
+    }
+  </style>
+  <g stroke="#87afff" opacity=".65" stroke-dasharray="3 5">
+    <path d="m20 161 266 151 238-132M44 218 332 59l160 95M230 44v344m158-269v230"/>
+    <ellipse cx="270" cy="245" rx="255" ry="138"/>
+  </g>
+  <use href="#plus" x="78" y="111"/><use href="#plus" x="452" y="80"/><use href="#plus" x="480" y="314"/><use href="#plus" x="126" y="358"/>
+  <use href="#sheet" y="105" filter="url(#soft)" fill="#133da7" opacity=".29"/>
+  <use href="#sheet" y="89" fill="#214eaf" stroke="#2856c1" stroke-width="4"/>
+  <use href="#sheet" y="81" fill="url(#base)" stroke="#b1dcff" stroke-width="2"/>
+  <path d="m93 256 127 73q10 6 22 0l208-119v-35l-357 27Z" fill="#a8cbff" opacity=".8"/>
+  <use href="#sheet" y="45" fill="#9cbcff" stroke="#e7f9ff" stroke-width="2"/>
+  <use href="#sheet" y="36" fill="url(#page)" stroke="#fff" stroke-width="1.8"/>
+  <use href="#sheet" y="21" fill="#1847bb" filter="url(#soft)" opacity=".27"/>
+  <g class="document">
+    <use href="#sheet" y="7" fill="#b3cdff" stroke="#c5ddff" stroke-width="3"/>
+    <use href="#sheet" fill="url(#page)" stroke="#fff" stroke-width="2.7"/>
+    <g transform="matrix(.88 .5 -.96 .52 302 89)" stroke-linecap="round">
+      <path d="M14 11H79" stroke="#335cd4" stroke-width="9"/>
+      <path d="M14 30H117M14 42H90" stroke="#aac9ff" stroke-width="5"/>
+      <path d="M14 68H125M14 103H125M14 138H125M14 173H125" stroke="#adc6e9" stroke-width="1.5"/>
+      <g fill="#709DF7"><rect x="14" y="78" width="14" height="14" rx="4"/><rect x="14" y="113" width="14" height="14" rx="4"/><rect x="14" y="148" width="14" height="14" rx="4"/></g>
+      <path d="m17 84 4 4 5-7m-9 38 4 4 5-7m-9 38 4 4 5-7" stroke="white" stroke-width="2.4"/>
+      <path d="M43 85H110M43 120H96M43 155H119" stroke="#8eace8" stroke-width="5"/>
+    </g>
+    <g class="scan" opacity="0"><path d="m159 114 186 109" stroke="#4dafff" stroke-width="7"/><path d="m157 113 186 109" stroke="url(#shine)" stroke-width="5"/></g>
+  </g>
+  <g class="proof">
+    <ellipse cx="368" cy="284" rx="61" ry="16" fill="#173e98" filter="url(#soft)" opacity=".52"/>
+    <circle cx="362" cy="236" r="56" fill="#193eaa"/>
+    <circle cx="367" cy="229" r="56" fill="url(#lens)" stroke="#d9efff" stroke-width="2.5"/>
+    <circle cx="367" cy="229" r="46" stroke="#fff" opacity=".32"/>
+    <path d="m341 230 17 17 34-38" stroke="#142d91" stroke-opacity=".28" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 3)"/>
+    <path d="m341 230 17 17 34-38" stroke="white" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g filter="url(#goo)" fill="url(#base)"><circle cx="137" cy="122" r="15"/><circle class="ink" cx="178" cy="122" r="11"/><circle cx="105" cy="122" r="7"/></g>
+  <circle cx="441" cy="124" r="6" fill="#619eff"/><circle cx="107" cy="311" r="4" fill="#76a4ff"/>
+</svg>

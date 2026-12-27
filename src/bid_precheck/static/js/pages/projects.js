@@ -54,9 +54,9 @@ function renderFormalCard(p) {
     }
   }
   return `
-    <div class="card" data-open-project="${esc(p.id)}">
+    <a class="card" href="#/projects/${esc(p.id)}" data-open-project="${esc(p.id)}">
       <div class="title">
-        <span>${esc(p.name)}</span>
+        <span class="project-name">${esc(p.name)}</span>
         <span class="pill gray">${esc(roleLabel(p.my_role))}</span>
         ${p.purged_at ? `<span class="pill gray">已清理</span>` : ""}
       </div>
@@ -68,27 +68,27 @@ function renderFormalCard(p) {
       <div class="row"><span class="sub">要点表</span><span>${checkpointSetBadge(p.latest_checkpoint_set)}</span></div>
       <div class="row"><span class="sub">当前阶段</span><span>${esc(deriveStageText(p))}</span></div>
       <div class="row"><span class="sub">最近一次检查</span><span class="result-counts">${lastRunHtml}</span></div>
-    </div>
+    </a>
   `;
 }
 
 function renderDrillCard(p) {
   const lr = p.latest_review_run;
   return `
-    <div class="card" data-open-project="${esc(p.id)}">
+    <a class="card" href="#/projects/${esc(p.id)}" data-open-project="${esc(p.id)}">
       <div class="title">
-        <span>${esc(p.name)}</span>
+        <span class="project-name">${esc(p.name)}</span>
         <span class="pill purple">演练</span>
         <span class="pill gray">${esc(roleLabel(p.my_role))}</span>
       </div>
       <div class="row"><span class="sub">当前状态</span><span>${lr ? runStatusBadge(lr) : `<span class="muted">还没开始</span>`}</span></div>
       ${lr && lr.status === "completed" ? `<div class="row"><span class="sub">最近结果</span><span class="result-counts">${findingsSummaryPills(lr.findings_summary)}</span></div>` : ""}
-    </div>
+    </a>
   `;
 }
 
 export async function renderProjectsPage(root) {
-  root.innerHTML = `<div class="muted" style="padding:40px;text-align:center">正在加载项目列表...</div>`;
+  root.innerHTML = `<div class="load-status" role="status">正在加载项目列表…</div>`;
   const projects = await listProjects();
   const formal = projects.filter((p) => !p.is_drill);
   const drills = projects.filter((p) => p.is_drill);
@@ -105,15 +105,16 @@ export async function renderProjectsPage(root) {
       </div>
     </div>
 
-    <div class="section-title">正式项目（${formal.length}）</div>
+    <h2 class="section-title">正式项目 <span class="count">${formal.length}</span></h2>
     ${formal.length
       ? `<div class="cards">${formal.map(renderFormalCard).join("")}</div>`
-      : `<div class="panel muted" style="text-align:center;padding:36px">还没有参与的正式投标项目，点右上角「＋ 新建项目」开始。</div>`}
+      : `<div class="panel blank-project"><img src="/static/review.svg" alt="" width="150" height="122">
+         <h3>还没有参与的正式投标项目</h3><a href="#/new">新建项目并上传招标文件 →</a></div>`}
 
-    <div class="section-title">演练项目（${drills.length} · ${DRILL_NOTICE}）</div>
+    <h2 class="section-title drill-title">演练项目 <span class="count">${drills.length}</span><span class="drill-note">${DRILL_NOTICE}</span></h2>
     ${drills.length
       ? `<div class="cards">${drills.map(renderDrillCard).join("")}</div>`
-      : `<div class="panel muted" style="text-align:center;padding:28px">暂无演练项目。</div>`}
+      : `<div class="panel blank-drill">暂无演练项目。<a href="#/new-drill">新建演练项目 →</a></div>`}
   `;
 
   root.querySelector("#btnNewProject")?.addEventListener("click", () => {
@@ -121,10 +122,5 @@ export async function renderProjectsPage(root) {
   });
   root.querySelector("#btnNewDrill")?.addEventListener("click", () => {
     location.hash = "#/new-drill";
-  });
-  root.querySelectorAll("[data-open-project]").forEach((card) => {
-    card.addEventListener("click", () => {
-      location.hash = `#/projects/${card.getAttribute("data-open-project")}`;
-    });
   });
 }
