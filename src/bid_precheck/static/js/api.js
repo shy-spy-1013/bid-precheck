@@ -249,6 +249,8 @@ export const getReviewRunResults = (runId, signal = currentPageSignal()) =>
   apiFetch("GET", `${runPath(runId)}/results`, undefined, signal);
 export const updateFindingDisposition = (findingId, body, signal = currentPageSignal()) =>
   apiFetch("PATCH", `/api/review-findings/${encodeURIComponent(findingId)}/disposition`, body, signal);
+export const batchUpdateFindingDisposition = (runId, body, signal = currentPageSignal()) =>
+  apiFetch("POST", `${runPath(runId)}/findings/batch-disposition`, body, signal);
 export const getInheritPreview = (runId, signal = currentPageSignal()) =>
   apiFetch("GET", `${runPath(runId)}/inherit-preview`, undefined, signal);
 export const applyInherit = (runId, findingIds, signal = currentPageSignal()) =>

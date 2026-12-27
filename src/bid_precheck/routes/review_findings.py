@@ -7,10 +7,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Connection
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import audit
 from ..authz import pages_reprocessed, require_project_role
+from ..finding_aggregator import LOCATION_FIELDS, aggregate_findings
 from ..identity import Identity, current_identity
 from ..stage1_extractor import _normalized
 from ..stage3_reviewer import manual_scope
@@ -23,7 +24,6 @@ INVALID_PAGE = "请指认本轮投标文件中已完成读取的有效依据页"
 RANK = {"red": 3, "yellow": 2, "need_human": 1}
 STATE_FIELDS = ("disposition", "disposition_reason", "override_evidence_refs_json", "version")
 STATE_COLUMNS = ", ".join(STATE_FIELDS)
-LOCATION_FIELDS = ("bid_doc_id", "bid_page", "page_content_sha256", "bbox_json")
 
 
 class EvidencePage(BaseModel):
@@ -31,11 +31,32 @@ class EvidencePage(BaseModel):
     bid_page: int = Field(strict=True, ge=1, le=2147483647)
 
 
-class Disposition(BaseModel):
-    expected_version: int = Field(strict=True, ge=1)
+class DispositionChoice(BaseModel):
     disposition: Literal["open", "human_approved", "overruled_false_positive", "need_human_resolved", "fixed"]
     disposition_reason: str | None = None
     override_evidence_refs: list[EvidencePage] | None = None
+
+
+class Disposition(DispositionChoice):
+    expected_version: int = Field(strict=True, ge=1)
+
+
+class BatchDispositionItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    finding_id: UUID
+    expected_version: int = Field(strict=True, ge=1)
+
+
+class BatchDisposition(DispositionChoice):
+    model_config = ConfigDict(extra="forbid")
+    items: list[BatchDispositionItem] = Field(min_length=1, max_length=100)
+
+    @field_validator("items")
+    @classmethod
+    def unique_findings(cls, items):
+        if len({item.finding_id for item in items}) != len(items):
+            raise ValueError("请勿重复选择同一条问题")
+        return items
 
 
 class InheritRequest(BaseModel):
@@ -129,9 +150,9 @@ def results(run_id: UUID, request: Request, user: Identity = Depends(current_ide
         attach_execution_receipts(conn, tenant, [run])
         public = _run_payload(run)
         public["findings_summary"] = _public_findings(findings, purged)
-        return dict(run=public, execution_receipt=public["execution_receipt"], project=project, checkpoint_set=cp_set, lot_limits=limits,
-                    bid_documents=documents, quote_items=quotes, findings=findings,
-                    page_history_unavailable=unavailable)
+    return dict(run=public, execution_receipt=public["execution_receipt"], project=project,
+                checkpoint_set=cp_set, lot_limits=limits, bid_documents=documents, quote_items=quotes,
+                findings=findings, page_history_unavailable=unavailable, **aggregate_findings(findings, purged=purged))
 
 
 def _compatible(finding: dict, disposition: str) -> bool:
@@ -197,16 +218,43 @@ def disposition(finding_id: UUID, body: Disposition, request: Request,
         ).fetchone()
         if finding["version"] != body.expected_version:
             raise HTTPException(409, "他人已处理此条，请刷新后再试")
-        choice = body.disposition
-        if not _compatible(finding, choice):
-            raise HTTPException(422, "请按问题类型选择处理方式，系统未完成核查或待人工确认的问题需人工核对")
-        reason = (body.disposition_reason or "").strip() or None
-        if choice not in ("open", "fixed") and not reason:
-            raise HTTPException(422, "请填写处理理由")
-        refs = None
-        if choice == "overruled_false_positive":
-            refs = _verified_refs(conn, user.tenant_id, run["bid_batch_id"], body.override_evidence_refs)
-        return _save(conn, user, project["id"], finding, choice, reason, refs)
+        reason, refs = _validate_choice(conn, user, run, [finding], body)
+        return _save(conn, user, project["id"], finding, body.disposition, reason, refs)
+
+
+def _validate_choice(conn, user, run, findings, body: DispositionChoice):
+    choice = body.disposition
+    if any(not _compatible(f, choice) for f in findings):
+        raise HTTPException(422, "请按问题类型选择处理方式，系统未完成核查或待人工确认的问题需人工核对")
+    reason = (body.disposition_reason or "").strip() or None
+    if choice not in ("open", "fixed") and not reason:
+        raise HTTPException(422, "请填写处理理由")
+    refs = None
+    if choice == "overruled_false_positive":
+        refs = _verified_refs(conn, user.tenant_id, run["bid_batch_id"], body.override_evidence_refs)
+    return reason, refs
+
+
+@router.post("/review-runs/{run_id}/findings/batch-disposition")
+def batch_disposition(run_id: UUID, body: BatchDisposition, request: Request,
+                      user: Identity = Depends(current_identity)) -> dict:
+    expected = {item.finding_id: item.expected_version for item in body.items}
+    with request.app.state.db.tenant_tx(user.tenant_id) as conn:
+        run, project = _context(conn, user, run_id)
+        if message := _blocked(run, project):
+            raise HTTPException(409, message)
+        findings = conn.execute(
+            f"""SELECT id,level,finding_type,{STATE_COLUMNS} FROM app.review_findings
+                 WHERE tenant_id=%s AND run_id=%s AND id=ANY(%s::uuid[])
+                 ORDER BY id FOR UPDATE""", (user.tenant_id, run_id, sorted(expected)),
+        ).fetchall()
+        if len(findings) != len(expected):
+            raise HTTPException(404, "本轮检查中找不到所选问题")
+        if any(f["version"] != expected[f["id"]] for f in findings):
+            raise HTTPException(409, "部分记录已被他人处理，本次未保存，请刷新后再试")
+        reason, refs = _validate_choice(conn, user, run, findings, body)
+        updated = [_save(conn, user, project["id"], f, body.disposition, reason, refs) for f in findings]
+        return dict(updated=updated, updated_count=len(updated))
 
 
 def _effective_spec(row: dict) -> tuple[str, str, str, str] | None:

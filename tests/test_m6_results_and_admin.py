@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import nullcontext
+from copy import deepcopy
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -15,6 +16,7 @@ from pydantic import ValidationError
 from bid_precheck import purge
 from bid_precheck.app import create_app
 from bid_precheck.config import Settings
+from bid_precheck.finding_aggregator import aggregate_findings
 from bid_precheck.identity import Identity, current_identity
 from bid_precheck.routes import project_admin, review_findings as rf
 from bid_precheck.worker import FindingDraft, JobHandlers, ParsedPageResult, QuoteItemDraft, ReviewWorker
@@ -34,7 +36,7 @@ def offline():
 def test_接口注册与中文提示(offline):
     paths = offline.app.openapi()["paths"]
     routes = rf.router.routes + project_admin.router.routes
-    assert len(routes) == 10
+    assert len(routes) == 11
     for route in routes:
         assert next(iter(route.methods)).lower() in paths[route.path]
         assert route.endpoint.__annotations__["return"] in (dict, list[dict])
@@ -208,13 +210,14 @@ def test_清理命令必须明确范围(monkeypatch, args):
 
 
 # 仅在 isolated_services 的临时数据库与临时桶内运行。复用真实队列、触发器和两个业务角色。
-def _setup(client, sql, ids, codes, *, drill=False):
+def _setup(client, sql, ids, codes, *, drill=False, summaries=None):
     login(client, "a_biz")
     p = _new_project(client, is_drill=drill)
     pid = p["id"]
     tender = None if drill else _create_sealed_batch(client, pid, "tender_init", [1])["id"]
+    summaries = summaries or {}
     cp = _seed_checkpoint_set(sql, ids["ta"], pid, tender, ids["ua_biz"], with_ceiling=True,
-                              checkpoints_spec=[(code, "red", "要求" + code) for code in codes])
+                              checkpoints_spec=[(code, "red", summaries.get(code, "要求" + code)) for code in codes])
     return SimpleNamespace(pid=pid, base=f"/api/projects/{pid}", name=p["name"], cp=cp["id"],
                            tender=tender, tenant=ids["ta"], mode="drill" if drill else "formal")
 
@@ -244,7 +247,7 @@ def _new_version(sql, p, owner, *, specs=None, budget=None, ceiling=900, switche
     p.cp = str(new)
 
 
-def _round(client, sql, db, p, *, levels=None, changed=False, legacy=False, pause=False):
+def _round(client, sql, db, p, *, levels=None, reasons=None, changed=False, legacy=False, pause=False):
     batch = _create_sealed_batch(client, p.pid, "bid", [2])["id"]
     doc = sql.execute("SELECT id FROM app.documents WHERE batch_id=%s", (batch,)).fetchone()["id"]
     queued = client.post(p.base + "/review-runs", json=dict(
@@ -263,7 +266,7 @@ def _round(client, sql, db, p, *, levels=None, changed=False, legacy=False, paus
             ref.update(quote="历史引文", raw_text="历史残留")
         return [FindingDraft(
             "check_failed" if failed else "compliance_gap", "red" if failed else level,
-            "判定理由", cp["id"], cp["lineage_id"], cp["summary"], [ref],
+            (reasons or {}).get(code, "判定理由"), cp["id"], cp["lineage_id"], cp["summary"], [ref],
             ("c" if changed and code in ("changed", "pages", "raised") else "b") * 64,
         )]
 
@@ -703,3 +706,201 @@ def test_集成_旧库仅标记无任务永不误报完成(client, data, superus
         row = next(r for r in client.get("/api/projects").json() if r["id"] == p.pid)
         assert row["purge_status"] == client.get(p.base).json()["purge_status"] == "pending"
         assert row["purge_receipt"] == {}
+
+
+def _issue(key, text, reason="未提供", *, level="red", pages=(), **changes):
+    row = dict(id=key, code=key, checkpoint_id=key, finding_type="compliance_gap", level=level,
+               category="资格与符合性", checkpoint_snapshot_text=text, diff_reason=reason,
+               disposition="open", version=1, evidence_refs_json=[dict(bid_doc_id="doc", bid_page=p) for p in pages])
+    return row | changes
+
+
+def test_同一证照跨章合并且保留全部出处与版本():
+    rows = [_issue("B", "应提交营业执照扫描件", pages=[4, 2], level="yellow", disposition="fixed", version=3),
+            _issue("A", "营业执照", "缺少扫描件", pages=[4]),
+            _issue("C", "ＩＳＯ / IEC 27001", "过期"), _issue("D", "信息安全管理体系认证", "证书已失效")]
+    rows[0]["evidence_refs_json"][0]["bbox_json"] = [[1, 2, 3, 4], [5, 6, 7, 8]]
+    rows[1]["evidence_refs_json"][0]["bbox_json"] = [1, 2, 3, 4]
+    before = deepcopy(rows)
+    result = aggregate_findings(rows)
+    assert rows == before
+    assert result["grouping_summary"] == dict(
+        raw_finding_count=4, effective_issue_count=2, group_count=2, merged_group_count=2,
+        merged_raw_count=4, rollup_group_count=0, rollup_raw_count=0, single_count=0,
+        by_level_effective=dict(red=2, yellow=0, need_human=0, check_failed=0))
+    group, iso = result["finding_groups"]
+    assert group["group_id"].startswith("mg-") and group["primary_level"] == "red"
+    assert "营业执照" in group["title"] and "缺少扫描件" in group["summary_reason"]
+    assert "ISO 27001" in iso["title"] and "过期" in iso["title"]
+    assert group["member_finding_ids"] == ["A", "B"] and group["member_versions"] == {"A": 1, "B": 3}
+    assert [s["code"] for s in group["source_checkpoints"]] == ["A", "B"]
+    assert group["open_count"] == 1 and group["combined_disposition"] == "mixed"
+    assert [r["bid_page"] for r in group["merged_evidence_refs"]] == [2, 4]
+    assert group["merged_evidence_refs"][1]["bbox_json"] == [[1, 2, 3, 4], [5, 6, 7, 8]]
+    assert aggregate_findings(rows[1::-1])["finding_groups"] == [group]
+
+
+@pytest.mark.parametrize("first,second,reason", [
+    ("营业执照", "社保证明", "未附"), ("营业执照", "营业执照", "已过期"),
+    ("营业执照", "营业执照及纳税证明", "缺失"), ("ISO9001 和 ISO27001", "ISO9001 和 ISO27001", "缺少"),
+    ("增值电信业务经营许可证", "基础电信业务经营许可证", "未附"),
+    ("营业执照", "营业执照", "未见材料，可能已过期"),
+    ("工作站1配置清单", "工作站2配置清单", "未提供"),
+])
+def test_同页高相似也不得误合并(first, second, reason):
+    prefix = "投标人必须按本章附件要求提供相应的证明材料并加盖公章"
+    result = aggregate_findings([_issue("a", prefix + first, pages=[1]), _issue("b", prefix + second, reason, pages=[1])])
+    assert result["grouping_summary"]["merged_group_count"] == 0
+    assert result["grouping_summary"]["effective_issue_count"] == 2
+
+
+@pytest.mark.parametrize("summaries,reason", [
+    (["防火墙硬件要求", "数据库审计系统硬件配置要求", "序号2设备：敏感数据保护"], "未提供安全可靠测评"),
+    (["不少于10人项目团队及项目经理", "团队人员资质及社保证明"], "未提供社保证明"),
+    (["工作站1安可测评", "工作站2安可测评"], "未提供"),
+    (["序号 2 设备安可测评", "安可测评"], "未提供"),
+    (["第一包营业执照", "第二包营业执照"], "未提供"),
+    (["投标有效期不足时的要求", "投标有效期冲突处理"], "请核对"),
+    (["第一包交货期", "第二包交货期"], "不足"),
+])
+def test_实体动作不匹配或槽位不同不合并(summaries, reason):
+    rows = [_issue(str(i), text, reason) for i, text in enumerate(summaries)]
+    counts = aggregate_findings(rows)["grouping_summary"]
+    assert counts["merged_group_count"] == 0
+    assert counts["effective_issue_count"] == len(rows)
+
+
+@pytest.mark.parametrize("first,second,reason,title", [
+    ("营业执照不得过期", "营业执照", "未提供营业执照", "缺少营业执照"),
+    ("节能环保认证证书", "节能产品认证证书", "未提供", "缺少节能产品认证证书"),
+    ("网络安全专用产品", "安全销售许可", "未提供", "缺少网络安全专用产品证明"),
+    ("工作站 １、服务器安可测评", "服务器、工作站1、服务器安全可靠测评", "未提供", "缺少安全可靠测评"),
+])
+def test_同槽位证照按摘要识别实体按理由识别动作(first, second, reason, title):
+    group, = aggregate_findings([_issue("a", first, reason), _issue("b", second, reason)])["finding_groups"]
+    assert group["group_kind"] == "merged_issue"
+    assert group["title"] == title
+
+
+def test_期限须有共同依据或全部无依据且相似摘要要求页集合相同():
+    rows = [_issue(str(i), "投标有效期", "不足", pages=pages)
+            for i, pages in enumerate(([1], [1, 2], [2], (), ()))]
+    rows += [_issue("x", "免费质保期", "冲突", pages=[1]),
+             _issue("y", "质保期", "不足", evidence_refs_json=[dict(bid_doc_id="other", bid_page=1)]),
+             _issue("k", "提供驻场人员的简历清单", pages=[2, 3]),
+             _issue("l", "提供驻场人员简历清单。", pages=[3, 2]),
+             _issue("m", "提供驻场人员简历清单", pages=[3])]
+    merged = [g["member_finding_ids"] for g in aggregate_findings(rows)["finding_groups"]
+              if g["group_kind"] == "merged_issue"]
+    assert merged == [["0", "1"], ["3", "4"], ["k", "l"]]
+
+
+def test_强制独立和折叠阈值分色分模块逐条计数():
+    rows = [_issue(str(i), text, level=level, category="技术要求")
+            for i, (text, level) in enumerate([
+                ("防火墙吞吐量", "red"), ("防火墙并发数", "red"), ("防火墙接口", "yellow"),
+                ("服务器容量", "red"), ("服务器硬盘", "need_human"), ("服务器内存", "need_human")])]
+    rows += [_issue(kind, "营业执照", finding_type=kind)
+             for kind in ("scan_unreadable", "check_failed", "ceiling_exceed", "quote_math")]
+    rows += [_issue(name, name, checkpoint_id=None) for name in ("签字盖章自检清单", "平台另交自检清单")]
+    rows += [_issue(key, "核对期限", level="need_human") for key in ("a", "b", "c")]
+    result = aggregate_findings(rows)
+    groups, counts = result["finding_groups"], result["grouping_summary"]
+    assert counts["effective_issue_count"] == len(rows) == sum(counts["by_level_effective"].values())
+    assert counts["by_level_effective"] == dict(red=8, yellow=1, need_human=5, check_failed=1)
+    assert counts["single_count"] == 10 and counts["rollup_raw_count"] == 5
+    assert all(g["group_kind"] == "single" for g in groups[:-2])
+    assert groups[0]["primary_level"] == "check_failed"
+    assert [g["member_finding_ids"] for g in groups[1:3]] == [["ceiling_exceed"], ["quote_math"]]
+    assert groups[-2]["member_finding_ids"] == ["0", "1"] and "防火墙" in groups[-2]["title"]
+    assert groups[-1]["member_finding_ids"] == ["a", "b", "c"]
+
+
+def test_汇总清理所有类型仅保留定位字段():
+    rows = [_issue(key, "敏感营业执照", "未提供敏感信息", pages=[1]) for key in ("a", "b")]
+    rows += [_issue(key, "敏感摘要") for key in ("c", "d")] + [_issue("e", "敏感清单", checkpoint_id=None)]
+    rows[0]["evidence_refs_json"][0].update(quote="敏感原文", raw_text="敏感", page_content_sha256="h",
+                                              bbox_json=[[1, 2, 3, 4]])
+    groups = aggregate_findings(rows, purged=True)["finding_groups"]
+    assert len(groups) == 3 and "敏感" not in str(groups) and "营业执照" not in str(groups)
+    for g in groups:
+        assert g["title"].startswith("已清理") and g["summary_reason"] is None
+        assert all(c["checkpoint_snapshot_text"] is None for c in g["source_checkpoints"])
+        for ref in g["merged_evidence_refs"]:
+            assert set(ref) == set(rf.LOCATION_FIELDS)
+
+
+def test_集成_整组处理校验版本归属及逐条审计(client, superuser, data, worker_db, monkeypatch):
+    p = _setup(client, superuser, data["ids"], ["R", "Y", "M"],
+               summaries={"R": "营业执照", "Y": "营业执照扫描件"})
+    run = _round(client, superuser, worker_db, p, levels={"M": "need_human", "Y": "yellow"},
+                 reasons={"R": "未附营业执照", "Y": "缺少营业执照扫描件"})
+    other = _round(client, superuser, worker_db, p)
+    url = run.url + "/findings/batch-disposition"
+    assert run.result["grouping_summary"]["raw_finding_count"] == len(run.result["findings"]) == 3
+    assert {i for g in run.result["finding_groups"] for i in g["member_finding_ids"]} == set(run.findings.values())
+    assert run.result["run"]["findings_summary"] == dict(red=1, yellow=1, need_human=1, check_failed=0)
+    assert run.result["grouping_summary"]["effective_issue_count"] == 2
+    group = next(g for g in run.result["finding_groups"] if g["group_kind"] == "merged_issue")
+    assert group["primary_level"] == "red" and group["open_count"] == 2
+    items = [dict(finding_id=i, expected_version=group["member_versions"][i])
+             for i in reversed(group["member_finding_ids"])]
+    body = dict(items=items, disposition="human_approved", disposition_reason=" 核对无误 ")
+
+    def check(status, **changes):
+        response = client.post(url, json=body | changes)
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def changes():
+        return [a for a in client.get(p.base + "/audit-logs").json() if a["target_id"] in run.findings.values()]
+
+    login(client, "b_admin")
+    check(404)
+    login(client, "a_biz")
+    check(422, items=[])
+    check(422, items=[dict(finding_id=str(uuid4()), expected_version=1) for _ in range(101)])
+    check(422, items=items + items[:1])
+    check(422, extra=True)
+    check(422, items=[dict(items[0], expected_version=True)])
+    check(422, disposition_reason=" ")
+    check(422, items=items + [dict(finding_id=run.findings["M"], expected_version=1)])
+    for fid in (str(uuid4()), other.findings["R"]):
+        check(404, items=items + [dict(finding_id=fid, expected_version=1)])
+    for refs in (None, [_page(other)], [_page(run, 3)]):
+        check(422, disposition="overruled_false_positive", override_evidence_refs=refs)
+    check(409, items=[items[0], dict(items[1], expected_version=2)])
+    # 第二条写审计时故障，第一条数据和日志也须一起回滚。
+    with monkeypatch.context() as patch:
+        write = rf.audit.write
+
+        def fail_second(*args, **kwargs):
+            if args[4] == max(UUID(i["finding_id"]) for i in items):
+                raise rf.HTTPException(503, "写入中断")
+            write(*args, **kwargs)
+
+        patch.setattr(rf.audit, "write", fail_second)
+        check(503)
+    assert not changes()
+    assert all(f["version"] == 1 and f["disposition"] == "open" for f in client.get(run.url + "/results").json()["findings"])
+    saved = check(200, disposition="overruled_false_positive", override_evidence_refs=[_page(run)] * 2)
+    assert saved["updated_count"] == len(saved["updated"]) == 2
+    assert {f["id"] for f in saved["updated"]} == {item["finding_id"] for item in items}
+    logs = changes()
+    assert len(logs) == 2 and {a["target_id"] for a in logs} == {item["finding_id"] for item in items}
+    for log in logs:
+        before, after = log["payload"]["before"], log["payload"]["after"]
+        assert log["action"] == "override" and before["version"] == 1 and after["version"] == 2
+        assert after["disposition_reason"] == "核对无误"
+        assert after["override_evidence_refs_json"] == [dict(bid_doc_id=run.doc, bid_page=1, page_content_sha256="a"*64)]
+    check(409, items=[dict(items[0], expected_version=2), items[1]])
+    assert len(changes()) == 2
+    refreshed = client.get(run.url + "/results").json()
+    saved_group = next(g for g in refreshed["finding_groups"] if g["group_id"] == group["group_id"])
+    assert saved_group["open_count"] == 0 and saved_group["combined_disposition"] == "overruled_false_positive"
+    assert saved_group["member_versions"] == {item["finding_id"]: 2 for item in items}
+    assert client.post(p.base + "/purge", json={"confirm_project_name": p.name}).status_code == 200
+    check(409, items=[dict(i, expected_version=2) for i in items])
+    purged = client.get(run.url + "/results").json()
+    assert purged["grouping_summary"]["merged_group_count"] == 0
+    assert "营业执照" not in str(purged["finding_groups"]) and "判定理由" not in str(purged["finding_groups"])

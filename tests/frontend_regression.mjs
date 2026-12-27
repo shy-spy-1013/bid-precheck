@@ -826,7 +826,10 @@ function setupResults(data = resultsData(), handle = () => null) {
   inheritance.querySelector = scope(["#previewDetails", "#applyPrevious", "#dismissPreview", '[role="alert"]']).querySelector;
   const levels = Object.fromEntries(["all", "red", "yellow", "need_human", "check_failed"].map(level =>
     [level, { ...element(), dataset: { level }, setAttribute(key, value) { this[key] = value; } }]));
-  root.querySelectorAll = key => key === "[data-level]" ? Object.values(levels) : [];
+  const views = Object.fromEntries(["summary", "detail"].map(view =>
+    [view, { ...element(), dataset: { view }, setAttribute(key, value) { this[key] = value; } }]));
+  root.querySelectorAll = key => key === "[data-level]" ? Object.values(levels) :
+    key === "[data-view]" && data.finding_groups ? Object.values(views) : [];
   ids.dialogMask = element();
   ids.closePreview = element();
   ids.dispositionForm = scope(["#reason", "#evidenceDoc", "#evidencePage", "#useCurrent", "#saveDisposition",
@@ -855,7 +858,11 @@ function setupResults(data = resultsData(), handle = () => null) {
     await renderRunResultsPage(root, "a", "c", beginPage());
     await tick();
   };
-  return { root, find, viewer, inheritance, calls, levels, click, load, form: ids.dispositionForm };
+  function clickGroup(group, dataset) {
+    const target = { closest: key => key === "button" ? { dataset } : key === "[data-group]" ? { dataset: { group } } : null };
+    return find("#findings").events.click({ target });
+  }
+  return { root, find, viewer, inheritance, calls, levels, views, click, clickGroup, load, form: ids.dispositionForm };
 }
 
 test("结果拒绝其他项目，未校验通过不请求预览和投标原文", async () => {
@@ -1704,4 +1711,135 @@ test("旧建议冲突显示两边内容，保留手填、选择和当前页面",
   assert.equal(submitted.length, 2);
   assert.deepEqual(submitted[0], submitted[1]);
   assert.equal(submitted[1].decisions[0].corrected_bid_deadline, "2028-02-29T09:00:00+08:00");
+});
+
+function groupedResults() {
+  const data = resultsData();
+  const issue = { finding_type: "compliance_gap", level: "yellow", disposition: "open", version: 3 };
+  const page = { bid_doc_id: "e", bid_page: 2 };
+  data.findings = [data.findings[1],
+    { ...issue, id: "a", code: "Q1", level: "red", checkpoint_snapshot_text: "营业执照扫描件", diff_reason: "缺少附件" },
+    { ...issue, id: "b", code: "Q2", checkpoint_snapshot_text: "营业执照", disposition: "human_approved",
+      version: 4, disposition_reason: "现场核对过", evidence_refs_json: [page] },
+    { ...issue, id: "c", code: "T1", diff_reason: "接口数量", evidence_refs_json: [page] },
+    { ...issue, id: "d", code: "T2", diff_reason: "吞吐量", disposition: "fixed" },
+  ];
+  data.finding_groups = [
+    { group_kind: "single", group_id: "sg", member_finding_ids: ["g"] },
+    { group_kind: "merged_issue", group_id: "mg", primary_level: "red", title: "缺少营业执照",
+      total_count: 2, open_count: 1, combined_disposition: "mixed", summary_reason: "核对<附件>",
+      member_finding_ids: ["a", "b"], member_versions: { a: 3, b: 4 }, merged_evidence_refs: [page],
+      source_checkpoints: data.findings.slice(1, 3) },
+    { group_kind: "rollup_group", group_id: "rg", primary_level: "yellow", title: "技术要求 · 防火墙相关问题",
+      total_count: 2, open_count: 1, member_finding_ids: ["c", "d"] },
+  ];
+  data.grouping_summary = { effective_issue_count: 4, raw_finding_count: 5,
+    by_level_effective: { red: 1, yellow: 2, check_failed: 1, need_human: 0 } };
+  return data;
+}
+
+test("汇总按最高级别和整组待处理筛选，逐条明细按原记录筛选", async () => {
+  const { load, root, levels, views, find } = setupResults(groupedResults());
+  await load();
+  const list = find("#findings"), status = find("#handling");
+  assert.match(root.innerHTML, /汇总视图[\s\S]*逐条明细[\s\S]*共 4 个问题 · 对应 5 条检查记录/);
+  assert.match(root.innerHTML, /全部 4[\s\S]*扣分提醒 2/);
+  assert.match(list.innerHTML, /未能读出总价[\s\S]*缺少营业执照[\s\S]*对应 2 处招标要求[\s\S]*核对&lt;附件&gt;/);
+  assert.doesNotMatch(root.innerHTML + list.innerHTML, /补遗|终审|留痕|批次|标尺|继承/);
+  levels.yellow.events.click();
+  assert.doesNotMatch(list.innerHTML, /营业执照/);
+  status.value = "handled";
+  status.events.change();
+  assert.match(list.innerHTML, /显示 1\/2 项[\s\S]*吞吐量/);
+  assert.doesNotMatch(list.innerHTML, /接口数量/);
+  levels.red.events.click();
+  assert.match(list.innerHTML, /暂无问题记录/);
+  status.value = "open";
+  status.events.change();
+  assert.match(list.innerHTML, /缺少营业执照[\s\S]*Q1[\s\S]*Q2/);
+  views.detail.events.click();
+  assert.equal(levels.yellow.textContent, "扣分提醒 3");
+  assert.equal(levels.all.textContent, "全部 5");
+  assert.match(list.innerHTML, /Q1/);
+  assert.doesNotMatch(list.innerHTML, /Q2|统一处理|对应 2 处/);
+  views.summary.events.click();
+  assert.equal(levels.all.textContent, "全部 4");
+  assert.match(list.innerHTML, /统一处理 2 条/);
+});
+
+test("合并卡可跳页，一次提交全部版本和依据页，刷新后按已处理展示", async () => {
+  const data = groupedResults();
+  const { load, clickGroup, calls, form, find } = setupResults(data, url => {
+    if (url.endsWith("/batch-disposition")) {
+      const group = data.finding_groups[1];
+      group.open_count = 0;
+      group.combined_disposition = "overruled_false_positive";
+      for (const f of data.findings.slice(1, 3)) {
+        f.disposition = group.combined_disposition;
+        group.member_versions[f.id] = ++f.version;
+      }
+      return response({ updated_count: 2 });
+    }
+  });
+  await load();
+  await clickGroup("mg", { ref: "0" });
+  assert.equal(calls.at(-1).url, "/api/documents/e/pages/2?run_id=c");
+  clickGroup("mg", { groupChoice: "overruled_false_positive" });
+  assert.match(ids.layer.innerHTML, /同步更新全部 2 条记录/);
+  form.querySelector("#useCurrent").events.click();
+  form.querySelector("#reason").value = " 见附件 ";
+  await Promise.all([form.events.submit(submitEvent), form.events.submit(submitEvent)]);
+  const posts = calls.filter(c => c.method === "POST" || c.method === "PATCH");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/review-runs/c/findings/batch-disposition");
+  assert.equal(posts[0].method, "POST");
+  assert.deepEqual(posts[0].body, {
+    disposition: "overruled_false_positive", disposition_reason: "见附件",
+    override_evidence_refs: [{ bid_doc_id: "e", bid_page: 2 }],
+    items: [{ finding_id: "a", expected_version: 3 }, { finding_id: "b", expected_version: 4 }],
+  });
+  const status = find("#handling");
+  status.value = "handled";
+  status.events.change();
+  assert.match(find("#findings").innerHTML, /已处理 · 系统判错了[\s\S]*data-group-choice="open"/);
+});
+
+test("同类问题默认折叠，展开后跳页和处置仅作用于所选记录", async () => {
+  const { find, load, click, calls, form } = setupResults(groupedResults(), url =>
+    url.endsWith("/disposition") ? response({ version: 4 }) : null);
+  await load();
+  const list = find("#findings");
+  assert.match(list.innerHTML, /<details [^>]*rollup-group[^>]*data-expand="rg"\s*>[\s\S]*共 2 项 · 待处理 1 项[\s\S]*涉及第 2 页/);
+  const details = { dataset: { expand: "rg" }, open: true };
+  list.contains = el => el === details;
+  list.events.toggle({ target: details });
+  click("d", { edit: "" });
+  assert.match(list.innerHTML, /data-expand="rg" open>[\s\S]*data-finding="d"[\s\S]*取消修改/);
+  await click("c", { ref: "0" });
+  assert.equal(calls.at(-1).url, "/api/documents/e/pages/2?run_id=c");
+  click("c", { choice: "human_approved" });
+  form.querySelector("#reason").value = "已确认";
+  await form.events.submit(submitEvent);
+  assert.deepEqual(calls.filter(c => c.method === "PATCH").map(c => c.url), ["/api/review-findings/c/disposition"]);
+  assert.ok(!calls.some(c => c.url.endsWith("/batch-disposition")));
+  assert.match(list.innerHTML, /data-expand="rg" open>/);
+});
+
+test("清理时汇总和明细均遮蔽标题、出处和理由，异常混组不可统一处理", async () => {
+  const data = groupedResults();
+  data.project.purged_at = "2026-12-27";
+  const { load, find, views, calls } = setupResults(data);
+  await load();
+  assert.match(find("#findings").innerHTML, /已清理的合并问题[\s\S]*已清理的同类问题/);
+  for (const view of Object.values(views)) {
+    view.events.click();
+    assert.doesNotMatch(find("#findings").innerHTML,
+      /营业执照|缺少附件|现场核对过|核对&lt;附件|防火墙|吞吐量|接口数量|Q1|data-group-choice|data-choice|data-ref/);
+  }
+  assert.ok(!calls.some(c => c.url.includes("/pages/")));
+  const mixed = groupedResults();
+  mixed.findings[2].level = "need_human";
+  const page = setupResults(mixed);
+  await page.load();
+  assert.doesNotMatch(page.find("#findings").innerHTML, /data-group-choice/);
 });

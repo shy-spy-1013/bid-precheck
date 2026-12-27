@@ -1,6 +1,6 @@
 import {
   applyInherit, currentPageSignal, getDocumentPage, getDocumentUrl, getInheritPreview,
-  getReviewRunResults, updateFindingDisposition,
+  batchUpdateFindingDisposition, getReviewRunResults, updateFindingDisposition,
 } from "../api.js";
 import {
   closeDialog, DRILL_NOTICE, esc, findingLevels, formatBeijingTime, openDialog,
@@ -212,6 +212,15 @@ function findingTitle(f) {
   return "报价整体核对";
 }
 
+function evidenceButtons(refs, docs, purged) {
+  if (purged) return "";
+  return (refs || []).map((ref, i) => {
+    const doc = docs.find(d => d.id === ref.bid_doc_id);
+    if (!validPage(doc, ref.bid_page)) return "";
+    return `<button class="link" data-ref="${i}">查看投标文件第 ${ref.bid_page} 页 · ${esc(doc.file_name)}</button>`;
+  }).join("");
+}
+
 function findingCard(f, docs, writable, purged, editing) {
   const level = levelOf(f);
   const [label, color] = findingLevels[level];
@@ -219,20 +228,15 @@ function findingCard(f, docs, writable, purged, editing) {
   const choices = ["need_human", "check_failed"].includes(level)
     ? ["need_human_resolved", "fixed"] : ["human_approved", "overruled_false_positive"];
   if (handled) choices.push("open");
-  const refs = (f.evidence_refs_json || []).map((ref, i) => {
-    const doc = docs.find(d => d.id === ref.bid_doc_id);
-    if (!validPage(doc, ref.bid_page)) return "";
-    return `<button class="link" data-ref="${i}" ${purged ? "disabled" : ""}>查看投标文件第 ${ref.bid_page} 页 · ${esc(doc.file_name)}</button>`;
-  }).join("");
   return `<article class="checkpoint-card finding" data-finding="${esc(f.id)}">
-    <div class="stage-actions"><b>${esc(findingTitle(f))}</b>
+    <div class="stage-actions"><b>${purged ? "已清理的问题" : esc(findingTitle(f))}</b>
       <span class="pill ${color}">${label}${level === "check_failed" ? "，请人工核对" : ""}</span>
       ${handled ? `<span class="pill ${f.disposition === "fixed" ? "amber" : "green"}">已处理 · ${actions[f.disposition]}</span>`
         : '<span class="pill gray">待处理</span>'}</div>
     ${!purged && f.checkpoint_snapshot_text ? `<p class="sub">${esc(f.checkpoint_snapshot_text)}</p>` : ""}
     <p>${purged ? "已随结标清理隐藏" : esc(f.diff_reason || "请对照投标文件人工核对")}</p>
-    <div class="stage-actions">${refs}</div>
-    ${handled && f.disposition_reason ? `<p class="handled-reason">处理理由 · ${esc(f.disposition_reason)}</p>` : ""}
+    <div class="stage-actions">${evidenceButtons(f.evidence_refs_json, docs, purged)}</div>
+    ${!purged && handled && f.disposition_reason ? `<p class="handled-reason">处理理由 · ${esc(f.disposition_reason)}</p>` : ""}
     ${writable ? `<div class="stage-actions card-actions">
       ${handled && !editing ? '<button data-edit>修改处理结果</button>' :
         choices.map(key => `<button data-choice="${key}">${actions[key]}</button>`).join("")}
@@ -241,10 +245,53 @@ function findingCard(f, docs, writable, purged, editing) {
   </article>`;
 }
 
+function groupChoices(group, members) {
+  if (group.group_kind !== "merged_issue" || members.length > 100 || members.length !== group.total_count ||
+      !members.every(f => ["red", "yellow"].includes(levelOf(f)) && group.member_versions[f.id] === f.version)) return [];
+  const choices = ["human_approved", "overruled_false_positive"];
+  if (group.open_count < group.total_count) choices.push("open");
+  return choices;
+}
+
+function mergedCard(group, members, docs, writable, purged, expanded, cards) {
+  const [label, color] = findingLevels[group.primary_level];
+  const total = group.total_count;
+  const status = group.open_count ? (group.open_count === total ? "待处理" : `待处理 ${group.open_count} 条`)
+    : `已处理 · ${actions[group.combined_disposition] || "各条处理结果不同"}`;
+  const choices = writable ? groupChoices(group, members) : [];
+  return `<article class="checkpoint-card issue-group merged-issue ${color}" data-group="${esc(group.group_id)}">
+    <div class="stage-actions"><span class="pill ${color}">${label}</span>
+      <b>${purged ? "已清理的合并问题" : esc(group.title)}</b>
+      <span class="pill gray">对应 ${total} 处招标要求</span><span class="sub">${status}</span></div>
+    ${purged ? "<p>已随结标清理隐藏</p>" : `<p>${esc(group.summary_reason)}</p>
+      <ul class="issue-sources">${group.source_checkpoints.map(s =>
+        `<li><b>${esc(s.code || s.category)}</b> ${esc(s.checkpoint_snapshot_text)}</li>`).join("")}</ul>
+      <div class="stage-actions">${evidenceButtons(group.merged_evidence_refs, docs, false)}</div>`}
+    ${writable ? `<div class="stage-actions card-actions">${choices.length ? `<b>统一处理 ${total} 条</b>` +
+      choices.map(key => `<button data-group-choice="${key}">${actions[key]}</button>`).join("")
+      : "请展开下方记录逐条处理"}</div>` : ""}
+    <details data-expand="${esc(group.group_id)}" ${expanded ? "open" : ""}>
+      <summary>查看关联的 ${total} 条检查记录</summary>${cards}</details>
+  </article>`;
+}
+
+function rollupCard(group, visible, purged, expanded, cards) {
+  const [label, color] = findingLevels[group.primary_level];
+  const pages = [...new Set(visible.flatMap(f => (f.evidence_refs_json || []).map(ref => ref.bid_page))
+    .filter(Number.isInteger))].sort((a, b) => a - b);
+  return `<details class="checkpoint-card issue-group rollup-group ${color}" data-expand="${esc(group.group_id)}" ${expanded ? "open" : ""}>
+    <summary><span class="pill ${color}">${label}</span> <b>${purged ? "已清理的同类问题" : esc(group.title)}</b>
+      <span class="sub">共 ${group.total_count} 项 · 待处理 ${group.open_count} 项 · 显示 ${visible.length}/${group.total_count} 项</span>
+      ${!purged && pages.length ? `<span class="sub">涉及第 ${pages.slice(0, 6).join("、")} 页${pages.length > 6 ? "等" : ""}</span>` : ""}
+    </summary>${cards}</details>`;
+}
+
 function dispositionDialog(f, choice, docs, current, save, reload) {
   const override = choice === "overruled_false_positive";
   const required = !["fixed", "open"].includes(choice);
-  openDialog(`<h2>${actions[choice]} · ${esc(findingTitle(f))}</h2>
+  const batch = f.group_kind === "merged_issue";
+  openDialog(`<h2>${actions[choice]} · ${esc(batch ? f.title : findingTitle(f))}</h2>
+    ${batch ? `<p>本次将同步更新全部 ${f.total_count} 条记录，包括其中已处理的记录。</p>` : ""}
     <form id="dispositionForm" class="checkpoint-editor">
       <label>处理理由（${required ? "必填" : "选填"}）<textarea id="reason" rows="3" ${required ? "required" : ""}>${choice === f.disposition ? esc(f.disposition_reason) : ""}</textarea></label>
       ${override ? `<label>本轮投标文件<select id="evidenceDoc" required><option value="">请选择文件</option>${docOptions(docs)}</select></label>
@@ -274,7 +321,9 @@ function dispositionDialog(f, choice, docs, current, save, reload) {
       error.textContent = "请填写处理理由";
       return;
     }
-    const body = { expected_version: f.version, disposition: choice, disposition_reason: reason || null };
+    const body = { disposition: choice, disposition_reason: reason || null };
+    if (batch) body.items = f.member_finding_ids.map(id => ({ finding_id: id, expected_version: f.member_versions[id] }));
+    else body.expected_version = f.version;
     if (override) {
       if (!validPage(doc(), Number(page.value))) {
         error.textContent = "请选择本轮投标文件并填写有效页码";
@@ -344,7 +393,7 @@ async function mountInheritance(host, runId, signal, apply, dismiss) {
 }
 
 export async function renderRunResultsPage(root, projectId, runId, signal = currentPageSignal()) {
-  const state = { level: "all", status: "all" };
+  const state = { level: "all", status: "all", view: "summary", expanded: new Set() };
   let busy = false;
   async function load() {
     if (signal.aborted) return;
@@ -389,8 +438,19 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
     const writable = !purged && !drill && run.status === "completed";
     const path = `#/projects/${esc(projectId)}/runs/${esc(runId)}`;
     const levels = { all: ["全部", "gray"], ...findingLevels };
-    const counts = Object.fromEntries(Object.keys(levels).map(key =>
+    const rawCounts = Object.fromEntries(Object.keys(levels).map(key =>
       [key, key === "all" ? findings.length : findings.filter(f => levelOf(f) === key).length]));
+    const byId = new Map(findings.map(f => [f.id, f]));
+    const groups = new Map((data.finding_groups || []).map(g => [g.group_id, g]));
+    const summary = data.grouping_summary;
+    const canGroup = Array.isArray(data.finding_groups) && summary && (groups.size || !findings.length);
+    const grouped = () => canGroup && state.view === "summary";
+    const countsForView = () => grouped() ? { all: summary.effective_issue_count, ...summary.by_level_effective } : rawCounts;
+    const counts = countsForView();
+    const views = canGroup ? `<div class="stage-actions finding-views" role="group" aria-label="问题清单视图">
+        <button data-view="summary" aria-pressed="${grouped()}">汇总视图</button>
+        <button data-view="detail" aria-pressed="${!grouped()}">逐条明细</button>
+      </div><p class="sub">按问题汇总共 ${summary.effective_issue_count} 个问题 · 对应 ${findings.length} 条检查记录</p>` : "";
     const find = key => root.querySelector(key);
     root.innerHTML = `<div class="crumb"><a href="#/projects">我的投标项目</a> /
       <a href="#/projects/${esc(projectId)}">${esc(project.name)}</a> / 检查结果</div>
@@ -413,33 +473,79 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
       </section>
       <div id="inheritance"></div>
       ${quoteCard(data)}
-      <div class="split-layout"><section class="panel" id="findingPanel"><h2>问题清单</h2><div id="findings"></div></section>
+      <div class="split-layout"><section class="panel" id="findingPanel"><h2>问题清单</h2>${views}<div id="findings"></div></section>
         <aside class="panel source-panel" id="bidViewer"></aside></div>`;
 
     const viewer = mountViewer(find("#bidViewer"), data, signal, state);
     const list = find("#findings"), status = find("#handling");
     find("#showFindings")?.addEventListener("click", () => scrollToSection(find("#findingPanel")));
     let editing = null;
-    function filter() {
-      const matches = findings.filter(f => (state.level === "all" || levelOf(f) === state.level) &&
-        (state.status === "all" || (state.status === "open") === (f.disposition === "open")));
-      list.innerHTML = matches.map(f => findingCard(f, docs, writable, purged, editing === f.id)).join("") ||
-        '<p class="sub">当前条件下暂无问题记录。</p>';
+    const matches = (level, open) => (state.level === "all" || level === state.level) &&
+      (state.status === "all" || (state.status === "open") === open);
+    const matchesItem = f => matches(levelOf(f), f.disposition === "open");
+    const cardFor = f => findingCard(f, docs, writable, purged, editing === f.id);
+    const membersOf = group => group.member_finding_ids.map(id => byId.get(id)).filter(Boolean);
+    function groupCard(group) {
+      const members = membersOf(group);
+      const expanded = state.expanded.has(group.group_id);
+      if (group.group_kind === "merged_issue") {
+        if (!matches(group.primary_level, group.open_count > 0)) return "";
+        return mergedCard(group, members, docs, writable, purged, expanded, members.map(cardFor).join(""));
+      }
+      const visible = members.filter(matchesItem);
+      if (!visible.length) return "";
+      const cards = visible.map(cardFor).join("");
+      return group.group_kind === "single" ? cards : rollupCard(group, visible, purged, expanded, cards);
     }
+    function filter() {
+      const html = grouped() ? [...groups.values()].map(groupCard) : findings.filter(matchesItem).map(cardFor);
+      list.innerHTML = html.join("") || '<p class="sub">当前条件下暂无问题记录。</p>';
+    }
+    list.addEventListener("toggle", ({ target }) => {
+      const id = target.dataset.expand;
+      if (!id || !list.contains(target)) return;
+      if (target.open) state.expanded.add(id);
+      else state.expanded.delete(id);
+    }, true);
     filter();
     status.value = state.status;
     status.addEventListener("change", () => { state.status = status.value; filter(); });
     const buttons = root.querySelectorAll("[data-level]");
+    const viewButtons = root.querySelectorAll("[data-view]");
+    viewButtons.forEach(button => button.addEventListener("click", () => {
+      state.view = button.dataset.view;
+      viewButtons.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+      const next = countsForView();
+      buttons.forEach(b => {
+        const key = b.dataset.level;
+        b.className = `pill ${next[key] ? levels[key][1] : "gray"}`;
+        b.textContent = `${levels[key][0]} ${next[key]}`;
+      });
+      filter();
+    }));
     buttons.forEach(button => button.addEventListener("click", () => {
       state.level = button.dataset.level;
       buttons.forEach(b => b.setAttribute("aria-pressed", String(b === button)));
       filter();
     }));
     list.addEventListener("click", ({ target }) => {
+      if (signal.aborted || busy) return;
       const card = target.closest("[data-finding]");
-      const f = card && findings.find(item => item.id === card.dataset.finding);
-      if (!f || signal.aborted || busy) return;
       const button = target.closest("button");
+      if (!card) {
+        const group = groups.get(target.closest("[data-group]")?.dataset.group);
+        if (!group || !button || purged) return;
+        const { ref, groupChoice } = button.dataset;
+        if (ref != null) return viewer.jump?.(group.merged_evidence_refs[Number(ref)], button);
+        if (writable && groupChoices(group, membersOf(group)).includes(groupChoice)) {
+          dispositionDialog(group, groupChoice, docs, viewer.current(), body => mutate(
+            () => batchUpdateFindingDisposition(runId, body, signal),
+            result => `已同步处理 ${result.updated_count} 条记录`), load);
+        }
+        return;
+      }
+      const f = byId.get(card.dataset.finding);
+      if (!f) return;
       if (!button || button.dataset.ref != null) {
         const ref = f.evidence_refs_json?.[Number(button?.dataset.ref || 0)];
         if (ref && !purged) return viewer.jump?.(ref, button || card.querySelector("[data-ref]"));

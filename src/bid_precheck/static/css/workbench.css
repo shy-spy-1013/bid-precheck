@@ -213,6 +213,20 @@ main:has(.run-complete) { max-width: 996px; }
 .diff-compare > div { border-radius: 11px; }
 .result-summary .pill[data-level] { border: 1px solid transparent; min-height: 36px; font-size: 14px; }
 .result-summary .pill[aria-pressed=true] { outline-offset: 2px; }
+.finding-views button[aria-pressed=true] {
+  background: var(--primary-weak);
+  color: var(--primary);
+  border-color: currentColor;
+  font-weight: 650;
+}
+.issue-group.red { border-inline-start: 3px solid var(--red); }
+.issue-group.amber { border-inline-start: 3px solid var(--amber); }
+.issue-group summary { cursor: pointer; line-height: 1.8; }
+.issue-group summary::marker { color: var(--primary); }
+.issue-group summary .sub { display: block; margin-top: 4px; }
+.issue-sources { padding-inline-start: 20px; line-height: 1.7; }
+.merged-issue details { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.merged-issue summary { color: var(--primary); }
 .finding:has(.pill.red), .finding:has(.pill.failed) { border-inline-start: 3px solid var(--red); }
 .finding:has(.pill.amber) { border-inline-start: 3px solid var(--amber); }
 .members-panel select, #createUser input { max-width: 100%; }
