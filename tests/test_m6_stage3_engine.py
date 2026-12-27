@@ -100,11 +100,16 @@ def test_配置与契约(settings):
     assert [hashlib.sha256(p.encode()).hexdigest() for p in (
         STAGE3_CHECKPOINT_SYSTEM_PROMPT, STAGE3_VLM_PAGE_SYSTEM_PROMPT,
         STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT, STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT,
+        STAGE3_RED_PASS_RECHECK_TAIL_PROMPT, STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT,
+        STAGE3_BATCH_RECHECK_TAIL_PROMPT,
     )] == [
-        "49ebb890db67fad31cc4d010258b4f238eda42d33b14f158b27ca005cd6bf954",
+        "508760144fb5d79f3dfd60de00126834ff4bfaa605fff50c7a0e5032342f2cd0",
         "e10994790506c786dc77f46b0d29bf147f546cb853b506b47185b45759bde3da",
         "5b89d871668a732f6fcc7cf90e092d0d6c32daad9ce719c1c30e56b0d574cc84",
-        "8f6c3f44bbe3785f5ae578c908896bef9f39d8b158acee4f255c9c4e49b153cf",
+        "0dfbef03f027444ecdd2c4881b3269591aea3e039a63557b3dee23bae0ba56f2",
+        "de43c21879f87c3b08afcb45cc60ad65d65c6512d39103fdc4a9c0d181344df0",
+        "7d8754245a422349b78ca4ffe2d9577c30bd5ed9408001f6a8441a0ca7255088",
+        "5d2159fb25be88e0d0b740e9e1f842b08305d193ca73212636feb318d43361c5",
     ]
     assert not VlmPageOutput(readable=True).footer_is_pure_boilerplate
     for schema, value in [
@@ -126,6 +131,25 @@ def test_初审和复核只查客观缺项并豁免低风险条款(prompt):
                  'commercial 或 format 且 proof_required="none"', "整体接受合同条款且正文无相反冲突",
                  '字体字号/行距/电子包容量要求时，直接判 "pass"，不得判 "need_human"'):
         assert rule in prompt
+
+
+@pytest.mark.parametrize("prompt", [STAGE3_CHECKPOINT_SYSTEM_PROMPT, STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT])
+def test_初审和复核从严核查模板中的红线(prompt):
+    assert '若 authority="reference_template" 且本身非 red、无 ★/▲，仅核验是否缺必交表格/函件' in prompt
+    assert "已定级为 red 或涉及 ★ 或 front_table/specific_requirement/unknown 的条款一律照常从严核查" in prompt
+
+
+def test_初审不得放行缺扫描件或遗漏关键交付环节的响应():
+    prompt = STAGE3_CHECKPOINT_SYSTEM_PROMPT
+    assert "明确要求随标附签章彩色扫描件或证件原件扫描件" in prompt
+    assert '仅在正文提供纯文字格式页且全书可读扫描页均无对应扫描件的，不得判 "pass"' in prompt
+    assert "核心交付路径/前置验收地点与要求明显冲突、超期或缺失关键环节" in prompt
+    assert '即使同条其他次要要求已响应，仍须判 "gap"，不要因「口径待定」或「部分响应」判 "need_human"' in prompt
+
+
+@pytest.mark.parametrize("prompt", [STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT])
+def test_批量初审和复核均须判定关键交付环节缺失(prompt):
+    assert "核心交付路径/前置验收环节明显缺失或冲突的（即使同条其他次要要求已响应），必须直接判 gap" in prompt
 
 
 @pytest.mark.parametrize("raw,expected", [

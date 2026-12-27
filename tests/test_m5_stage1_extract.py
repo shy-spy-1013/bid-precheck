@@ -31,7 +31,7 @@ from bid_precheck.stage1_prompts import (
     RescueLegendItem, SegmentExtractionOutput, SourceRefDraft, UnitPriceLimitsOutput,
 )
 from bid_precheck.stage3_reviewer import review_single_checkpoint
-from bid_precheck.tender_sections import PageSection, infer_page_sections
+from bid_precheck.tender_sections import PageSection, _authority, infer_page_sections
 from bid_precheck.worker import ReviewWorker
 
 from .conftest import _env, login
@@ -100,11 +100,25 @@ def test_阶段一提示词指纹():
         STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, STAGE1_ADDENDUM_SYSTEM_PROMPT,
     )] == [
         "b8a066648e1c25d99323dd719eb68920f137edb1eb02351cea32b406b2529293",
-        "bbcdef16d071691fb45074aa88ecf66713b2e6c0178fd7967ecbbb9f39f68b22",
-        "410e8db64e96e9a1dd0447e4e78991dbc969a6d189fc4cd660de7f71c9bfb620",
+        "898bcaffdc5b64e6538f20ffb611eba64dbc2622258e923077adb1f436ac42bf",
+        "d420356a1707963f2b928d6150301df3bacfc1c328d1e45eb5141cc5945863a0",
         "053bd59f3c3e9a5b6af7350dd48e8d58e10a9a27d93ff63ef18d4dffb9a8b289",
         "71484e2af45239f26d775dad6778a9a04121f1fd530ef637604101618e1f1ce6",
     ]
+
+
+@pytest.mark.parametrize("prompt", [STAGE1_SEGMENT_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT])
+def test_分段和补捞区分模板必交项与纯废标总则(prompt):
+    assert 'authority="reference_template" 的格式与附件样例，仅跳过空白模板中的示例占位文字与无废标后果的排版样例' in prompt
+    assert "必交函件、声明函、承诺书、填报项" in prompt
+    assert "「未提供/未按要求响应即投标无效/废标/拒绝」的条款，仍须按红线/扣分规则正常提取定级，不得一概压成 format" in prompt
+    assert '「某章/某方案 ★ 指标不满足即被拒绝」「修改招标需求无效」）标 "non_bid_rule"' in prompt
+
+
+def test_分段将明确否决和强制持证上岗要求单独定为红线():
+    assert "实质性负偏离否决后果的条款（即使未标 ★，或由 ▲ 单项/累计触发否决）" in STAGE1_SEGMENT_SYSTEM_PROMPT
+    assert "资格与强制持证上岗硬门槛" in STAGE1_SEGMENT_SYSTEM_PROMPT
+    assert "均须单独抽取并标为 red，不得归为 yellow 或 commercial" in STAGE1_SEGMENT_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize("prompt", [STAGE1_SEGMENT_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT])
@@ -1796,6 +1810,43 @@ def test_章节效力与当页生效(title, authority):
     assert sections[DOC, 1] == PageSection(title, authority)
 
 
+@pytest.mark.parametrize("top,sub,expected", [
+    ("招标公告", "一、投标文件格式", "front_table"),
+    ("投标邀请", "二、投标人须知", "front_table"),
+    ("投标人须知前附表", "三、项目概况", "front_table"),
+    ("投标材料格式", "三、投标人服务要求/实施方案偏离表", "reference_template"),
+    ("投标文件格式", "四、前附表", "reference_template"),
+    ("附件", "一、技术要求", "reference_template"),
+    ("投标人须知", "前附表", "front_table"),
+    ("中标合同", "专用条款", "front_table"),
+    ("投标人须知", "一、投标文件格式", "general_template"),
+    ("投标人须知", "二、服务要求", "general_template"),
+    ("中标合同", "三、项目概况", "general_template"),
+    ("采购需求", "一、前附表", "specific_requirement"),
+    ("采购需求", "二、投标文件格式", "specific_requirement"),
+    ("项目概况", "一、前附表", "front_table"),
+    ("项目背景", "二、技术要求", "specific_requirement"),
+    ("建设背景", "三、投标人须知", "background_info"),
+    ("现有系统", "四、投标文件格式", "background_info"),
+    ("项目背景", "五、说明", "background_info"),
+    ("其他", "一、服务要求", "specific_requirement"),
+])
+def test_子标题细化受大章效力限制(top, sub, expected):
+    chapter = "第三章 " + top
+    sections = infer_page_sections([page(1, chapter), page(2, sub)])
+    assert sections[DOC, 2] == PageSection(f"{chapter} > {sub}", expected)
+
+
+def test_通用条款仅在合同章下匹配通用范本():
+    assert _authority("第七章 合同条款", "一、通用条款") == "general_template"
+    assert _authority("第七章 其他", "一、通用条款") == "unknown"
+
+
+def test_无章号的独立标题仍可切换大章():
+    sections = infer_page_sections([page(1, "第一章 招标公告"), page(2, "投标文件格式")])
+    assert sections[DOC, 2] == PageSection("投标文件格式", "reference_template")
+
+
 def test_章节按文件逐页延续且略过目录组成汇总和不可读页():
     other = uuid4()
     pages = [
@@ -2047,9 +2098,11 @@ def test_常见等义章标题(title, authority):
 
 
 def test_仅空格分隔的表格小节需命中标题词():
-    pages = [page(1, "第五部分 采购需求\n1 项目背景"), page(2, "2 普通产品名称\n第五部分采购人将另行通知")]
+    pages = [page(1, "第五部分 采购需求\n1 项目背景"), page(2, "2 普通产品名称\n第五部分采购人将另行通知"),
+             page(3, "二、交付说明")]
     sections = infer_page_sections(pages)
     assert sections[DOC, 1] == sections[DOC, 2] == PageSection("第五部分 采购需求 > 1 项目背景", "background_info")
+    assert sections[DOC, 3] == PageSection("第五部分 采购需求 > 二、交付说明", "specific_requirement")
 
 
 @pytest.mark.parametrize("first,second,expected", [

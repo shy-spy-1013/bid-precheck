@@ -61,15 +61,31 @@ _BARE_SUB = {"专用条款", "通用条款", "专用合同条款", "通用合同
              "项目背景", "项目概况", "建设背景", "现状清单", "现有系统", "技术要求", "服务要求"}
 
 
+def _match_authority(title: str, *, chapter: str) -> SectionAuthority:
+    if "通用条款" in title and ("中标合同" in chapter or "合同条款" in chapter):
+        return "general_template"
+    for authority, keywords in _RULES:
+        if any(word in title for word in keywords):
+            return authority
+    return "unknown"
+
+
 def _authority(top: str, sub: str) -> SectionAuthority:
     chapter = _CHAPTER.sub("", re.sub(r"\s+", "", top), count=1)
-    for title in (re.sub(r"\s+", "", sub), chapter):
-        if "通用条款" in title and ("中标合同" in chapter or "合同条款" in chapter):
-            return "general_template"
-        for authority, keywords in _RULES:
-            if any(word in title for word in keywords):
-                return authority
-    return "reference_template" if chapter == "附件" else "unknown"
+    top_auth = _match_authority(chapter, chapter=chapter)
+    if top_auth == "unknown" and chapter == "附件":
+        top_auth = "reference_template"
+    if top_auth in ("front_table", "reference_template"):
+        return top_auth
+
+    sub_auth = _match_authority(re.sub(r"\s+", "", sub), chapter=chapter)
+    if top_auth == "general_template":
+        return sub_auth if sub_auth == "front_table" else top_auth
+    if top_auth == "specific_requirement":
+        return sub_auth if sub_auth == "background_info" else top_auth
+    if top_auth == "background_info":
+        return sub_auth if sub_auth in ("front_table", "specific_requirement") else top_auth
+    return sub_auth
 
 
 def _chapter_number(raw: str) -> int | None:
