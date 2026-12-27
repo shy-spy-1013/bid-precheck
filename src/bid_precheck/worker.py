@@ -1466,7 +1466,8 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
             )
             if switches or settings.stage3_batch_review_enabled or (pages and not full_bid and (scan or embedding_client)):
                 rows = conn.execute(
-                    """SELECT id,lineage_id,code,summary,category,severity,content_hash,structured_spec_json
+                    """SELECT id,lineage_id,code,summary,category,severity,content_hash,structured_spec_json,
+                              source_refs_json
                          FROM app.checkpoints
                         WHERE tenant_id=%s AND project_id=%s AND checkpoint_set_id=%s
                           AND status <> 'deprecated' ORDER BY code,id""",

@@ -44,7 +44,7 @@ from bid_precheck.stage3_prompts import (
     CheckpointBatchReviewOutput, CheckpointReviewOutput, QuoteExtractOutput, VlmPageOutput,
 )
 from bid_precheck.stage3_reviewer import (
-    _format_bid_overview, _normalize_quote, build_manual_checklist_findings, check_expired_certificates,
+    _checkpoint_xml, _format_bid_overview, _normalize_quote, build_manual_checklist_findings, check_expired_certificates,
     build_static_bid_cache_key, checkpoint_tier, compute_base_fingerprint, manual_scope,
     plan_checkpoint_batches, plan_page_cluster_batches, review_bid_checkpoints, review_checkpoint_batch,
     review_single_checkpoint, should_use_full_bid_prefix,
@@ -101,10 +101,10 @@ def test_配置与契约(settings):
         STAGE3_CHECKPOINT_SYSTEM_PROMPT, STAGE3_VLM_PAGE_SYSTEM_PROMPT,
         STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT, STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT,
     )] == [
-        "e96d6db867009522fac1b261f547d54e49260141ae5de1542f5c632e731b3d09",
+        "49ebb890db67fad31cc4d010258b4f238eda42d33b14f158b27ca005cd6bf954",
         "e10994790506c786dc77f46b0d29bf147f546cb853b506b47185b45759bde3da",
         "5b89d871668a732f6fcc7cf90e092d0d6c32daad9ce719c1c30e56b0d574cc84",
-        "1763fc4edf9703c2cc96e77e394f07c654104f9c3488da3fa40b72db35a81f10",
+        "8f6c3f44bbe3785f5ae578c908896bef9f39d8b158acee4f255c9c4e49b153cf",
     ]
     assert not VlmPageOutput(readable=True).footer_is_pure_boilerplate
     for schema, value in [
@@ -1815,6 +1815,73 @@ def test_Worker整轮批算向量和项目元数据(settings, monkeypatch, caplo
         assert caplog.text.count("向量检索不可用") == 1 and "不打印向量请求原文" not in caplog.text
 
 
+def test_要点标签只传递非空章节与效力():
+    path = '第三章 > "系统" & 环境'
+    for spec, extra in [
+        ({}, {}),
+        (dict(section_path=" ", section_authority=1), {}),
+        (dict(section_path=None, section_authority="unknown"), dict(authority="unknown")),
+        (dict(section_path=path, section_authority=""), dict(section=path)),
+        (dict(section_path=path, section_authority="background_info"),
+         dict(section=path, authority="background_info")),
+    ]:
+        xml = _checkpoint_xml(dict(CP, structured_spec_json=spec), None, cid="C01")
+        node = ElementTree.fromstring(xml)
+        assert node.attrib == dict(cid="C01", severity="red", **extra)
+        assert node.text == CP["summary"]
+
+
+@pytest.mark.parametrize("authority,severity,condition,reason,exempt", [
+    ("background_info", "yellow", "无前提", "属背景说明，不适用", True),
+    ("background_info", "yellow", "无前提", "属背景说明", False),
+    ("general_template", "yellow", "若本项目允许进口产品", "通用范本不适用", True),
+    ("general_template", "yellow", "若本项目允许进口产品", "前提不适用", True),
+    ("general_template", "yellow", "若本项目允许进口产品", "不适用", False),
+    ("general_template", "format", "无前提", "通用范本不适用", True),
+    ("general_template", "commercial", "无前提", "前提不适用", True),
+    ("general_template", "yellow", "无前提", "通用范本不适用", False),
+    ("general_template", "yellow", "投报多包时", "前提不适用", False),
+    ("reference_template", "yellow", "无前提", "通用范本不适用", False),
+])
+def test_区块效力空引文放行边界(settings, authority, severity, condition, reason, exempt):
+    cp = dict(CP, severity=severity, structured_spec_json=dict(section_authority=authority, condition=condition))
+    model = FakeModelClient(settings, json.dumps(dict(status="pass", diff_reason=reason, evidence_refs=[])))
+    result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model,
+                                      tender_switches={"allow_import": "no"})
+    assert [f.level for f in result.findings] == ([] if exempt else ["need_human"])
+
+
+@pytest.mark.parametrize("authority", ["background_info", "general_template"])
+@pytest.mark.parametrize("reason,condition", [
+    ("通用范本不适用", "若本项目允许进口产品"),
+    ("前提不适用", "若本项目允许进口产品"),
+    ("前提不适用", None),
+])
+@pytest.mark.parametrize("fields", [
+    dict(severity="red"),
+    dict(severity="yellow", is_star_clause=True),
+    dict(severity="commercial", is_star_clause=False, source_refs_json=[None, {}, {"is_star_clause": True}]),
+])
+def test_区块效力不豁免红灯或星号(settings, authority, reason, condition, fields):
+    spec = dict(section_authority=authority, condition=condition)
+    cp = dict(CP, structured_spec_json=spec, **fields)
+    model = FakeModelClient(settings, json.dumps(dict(status="pass", diff_reason=reason, evidence_refs=[])))
+    result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model,
+                                      tender_switches={"allow_import": "no"})
+    assert [f.level for f in result.findings] == ["need_human"]
+
+
+@pytest.mark.parametrize("status,refs", [
+    ("pass", [dict(doc_id=str(DOC), page=2, quote="不存在的依据")]),
+    ("need_human", []),
+])
+def test_区块效力不豁免失实引文或人工核查(settings, status, refs):
+    cp = dict(CP, severity="yellow", structured_spec_json=dict(section_authority="background_info"))
+    model = FakeModelClient(settings, json.dumps(dict(status=status, diff_reason="不适用", evidence_refs=refs)))
+    result = review_single_checkpoint(cp, [PAGE], tenant_id="t", model_client=model)
+    assert [f.level for f in result.findings] == ["need_human"]
+
+
 @pytest.mark.parametrize("condition,switches,reason,verified", [
     ("若本项目不允许进口产品", {"allow_import": "yes"}, "前提不适用，项目允许进口", True),
     ("本项目接受联合体投标时", {"allow_consortium": "no"}, "前提不适用，项目不接受联合体", True),
@@ -2973,6 +3040,46 @@ def test_Worker长书预取去重向量且分段扫描同批只结算一次(sett
     assert [r.reasoning_effort for r in calls] == ["none", None]
     assert lookup.call_count == 2
     embedding.embed.assert_called_once_with(["要点0", "要点1"], tenant_id=ctx.tenant_id)
+
+
+def test_集成_批审从来源识别背景说明中的星号(client, data, worker_db, superuser, dev_settings):
+    login(client, "a_biz")
+    ids = data["ids"]
+    pid = _new_project(client)["id"]
+    tender = _create_sealed_batch(client, pid, "tender_init", [1])
+    cp = _seed_checkpoint_set(superuser, ids["ta"], pid, tender["id"], ids["ua_biz"], locked=False,
+                              checkpoints_spec=[("K1", "yellow", "现状说明"), ("K2", "yellow", "系统列表")])
+    star_id = cp["checkpoint_ids"][1]
+    superuser.execute(
+        """UPDATE app.checkpoints
+              SET status='locked', structured_spec_json='{"section_path":"项目背景","section_authority":"background_info"}',
+                  source_refs_json=jsonb_build_array(jsonb_build_object('page', 1, 'is_star_clause', id=%s))
+            WHERE checkpoint_set_id=%s""", (star_id, cp["id"]),
+    )
+    superuser.execute(
+        "UPDATE app.checkpoint_sets SET status='locked', locked_by=%s, locked_at=now() WHERE id=%s",
+        (ids["ua_biz"], cp["id"]),
+    )
+    batch = _create_sealed_batch(client, pid, "bid", [1])
+    calls = []
+
+    def respond(req):
+        calls.append(req)
+        return _batch_json(*[_batch_row(i, diff_reason="属背景说明，不适用", evidence_refs=[]) for i in (1, 2)])
+
+    settings = dev_settings.model_copy(update=dict(stage3_batch_review_enabled=True, stage3_full_bid_prefix_enabled=True))
+    handlers = make_stage3_handlers(worker_db, None, None, settings, model_client=FakeModelClient(settings, respond))
+    handlers.parse_page = lambda ctx: ParsedPageResult("native", "b"*64, TEXT, [])
+    run = client.post(f"/api/projects/{pid}/review-runs", json=dict(
+        bid_batch_id=batch["id"], checkpoint_set_id=cp["id"], entry_mode="formal",
+    ))
+    assert run.status_code == 201
+    _drain(ReviewWorker(worker_db, handlers=handlers))
+    request, = calls
+    assert request.user_prompt.count('section="项目背景" authority="background_info"') == 2
+    rows = superuser.execute("SELECT checkpoint_id,level FROM app.review_findings WHERE run_id=%s",
+                             (run.json()["id"],)).fetchall()
+    assert [(str(r["checkpoint_id"]), r["level"]) for r in rows] == [(star_id, "need_human")]
 
 
 def test_集成_Worker整书三条合审零扫描零向量且费用只记一次(

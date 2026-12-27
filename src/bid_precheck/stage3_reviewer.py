@@ -706,9 +706,10 @@ def _checkpoint_xml(cp, bid_deadline, cid=None):
     if deadline := _deadline_date(bid_deadline):
         attrs["bid_deadline"] = deadline
     spec = cp.get("structured_spec_json") or {}
-    for key in ("condition", "proof_required"):
+    for key, attr in (("condition", "condition"), ("proof_required", "proof_required"),
+                      ("section_path", "section"), ("section_authority", "authority")):
         if isinstance(spec.get(key), str) and spec[key].strip():
-            attrs[key] = spec[key]
+            attrs[attr] = spec[key]
     return wrap_untrusted_document(_requirement(cp), tag="checkpoint", attrs=attrs)
 
 
@@ -770,21 +771,39 @@ def _is_optional_non_red_condition(cp: dict, condition: str) -> bool:
     return is_low_risk(cp) or bool(re.search(r"残疾人福利性单位|监狱企业|优先采购|可选加分|多包", condition))
 
 
+def _is_star_checkpoint(cp: dict) -> bool:
+    return bool(cp.get("is_star_clause")) or any(
+        isinstance(ref, dict) and ref.get("is_star_clause") for ref in cp.get("source_refs_json") or []
+    )
+
+
 def _finalize_parsed_checkpoint(cp, parsed, verified, counter, *, by_key, switches, scan_pages):
     refs, has_body_quote = verified
     reason = None
     level = "need_human"
     inapplicable = "前提不适用" in parsed.diff_reason
     if parsed.status == "pass":
-        condition = (cp.get("structured_spec_json") or {}).get("condition")
-        if inapplicable and not parsed.evidence_refs and isinstance(condition, str):
+        spec = cp.get("structured_spec_json") or {}
+        condition = spec.get("condition")
+        authority = spec.get("section_authority")
+        # 这两类区块单独把关，避免红灯或星号经通用前提豁免放行。
+        section_check = not parsed.evidence_refs and authority in ("background_info", "general_template")
+        if section_check:
+            if cp["severity"] != "red" and not _is_star_checkpoint(cp):
+                if authority == "background_info" and "不适用" in parsed.diff_reason:
+                    return []
+                if (authority == "general_template" and ("通用范本不适用" in parsed.diff_reason or inapplicable)
+                        and (_excluded_by_switch(condition if isinstance(condition, str) else "", switches)
+                             or is_low_risk(cp))):
+                    return []
+        elif inapplicable and not parsed.evidence_refs and isinstance(condition, str):
             if _excluded_by_switch(condition, switches):
                 return []
             if (cp["severity"] != "red" and condition.strip() not in ("", "无前提")
                     and _is_optional_non_red_condition(cp, condition)):
                 return []
         if not refs:
-            if is_low_risk(cp) and ((inapplicable and not condition) or any(
+            if not section_check and is_low_risk(cp) and ((inapplicable and not condition) or any(
                 (page := by_key.get((str(r.doc_id), r.page))) is not None
                 and not is_toc_page(page["extracted_text"] or "")
                 for r in parsed.evidence_refs

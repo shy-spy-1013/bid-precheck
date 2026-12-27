@@ -281,6 +281,10 @@ _RULES_END = """5. 平台另交且无需在投标文件重复提供的材料，�
 - credit_check_by="purchaser_or_agency" 时，采购人、集采机构或代理机构开标后自行查询信用记录的条款标 scope="non_bid_rule"，不得要求投标人附截图。信用查询仅在明确要求投标人随标附查询截图时标 proof_required="evidence_doc"，仅要求书面声明标 "statement"。
 - 公告或投标人须知仅照抄法定资格禁令或平台入库条件（同一单位负责人或直接控股、管理关系不得同投，前期整体设计、监理、检测回避，电子平台登记入库，未单设承诺函或截图要求的失信禁令），且投标格式未单设专项声明函或填报表时，severity="yellow"，不得标 red。明确单设声明函、填报表（如《控股管理关系表》）或要求附截图、证件的仍标 red。
 - 无 ★/▲ 且无明确无效、废标、拒绝字样的普通售后响应、安装培训安排不得标 red。核心总交货期、总工期、交付路径或验收期限仍按红线规则处理。
+- 结合外层标签的 section 与 authority 区分区块效力（前附表/专用条款 front_table ＞ 具体需求/评分 specific_requirement ＞ 通用范本 general_template ＞ 参考模板 reference_template ＞ 背景说明 background_info）：
+  ① authority="background_info" 的项目背景、现状描述或现有系统列表，除非含 ★/▲ 或明确要求投标人逐项响应，否则不立项；
+  ② authority="general_template" 的通用须知或合同范本，若与前附表或 <tender_switches> 冲突、或前附表明示不适用，跳过不立项；
+  ③ authority="reference_template" 的格式与附件样例，只提取明确要求的必交函件/承诺书/填报项，不把空白模板中的示例占位文字拆成实质性红灯条款。
 
 每条要点必须拆出四要素：
 - condition 必须如实写出原文明示的适用前提，如投标人代表非法定代表人时、若本项目不允许进口产品、若所投产品属于政府强制采购节能产品类别、联合体投标时、拟享受中小企业政策时。严禁将这些条件写成「无前提」，确无前提才填「无前提」。

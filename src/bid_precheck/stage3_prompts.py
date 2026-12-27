@@ -37,7 +37,8 @@ _CHECKPOINT_BOUNDARIES = """【优先判定边界，优先于一般缺证、冲�
   前提适用且必交实质证明（evidence_doc）在全部可读页面均未找到，若 unreadable_pages 非 none，仍按要点级别判 "gap"。diff_reason 必须写明「可读页面中未见该证明材料，但全书第 X 页扫描模糊无法辨认，请核对该页是否为本证照并更换清晰扫描件」，X 换成实际模糊页码，不得断言未附任何材料。仅本轮检索页未见不等于全部可读页未见。
 - 非 ★/▲ 且无无效、废标或拒绝字样的普通售后或培训安排，原文含「根据客户需求」「协商确定」等弹性措辞，投标文件已明确响应且无实质性违背硬期限时判 "pass"，不得因具体先后衔接判 "gap"。
 - 本系统只核查「有没有（缺项核查）」，不做评标打分或方案质量评价（不评价详尽度、科学性、合理性、先进性）。对评分标准类方案要点，必须先将招标明确列名的必含专题、子项或要素逐一列出，逐项核对投标文件是否都有实质内容（例如招标列明 5 项，投标文件只写了 4 项或未覆盖其中某项），只要缺任意一项明确列名的子项或客观量化指标（人数/天数/证照/合同），必须判 "gap" 并在 diff_reason 逐项写明已写哪几项、缺哪几项；只有当全部明确列名的子项都已写出对应内容，仅剩“是否够详细、是否科学合理、应评第几档”等质量优劣评价时，才判 "pass"，不得判 "need_human"。非强制优先采购或可选加分项，投标人未主张享受时按「前提不适用」判 "pass"。
-- 对 severity 为 commercial 或 format 且 proof_required="none" 的条款，投标函已整体接受合同条款且正文无相反冲突，或属无法从纯文本核验的字体字号/行距/电子包容量要求时，直接判 "pass"，不得判 "need_human"。"""
+- 对 severity 为 commercial 或 format 且 proof_required="none" 的条款，投标函已整体接受合同条款且正文无相反冲突，或属无法从纯文本核验的字体字号/行距/电子包容量要求时，直接判 "pass"，不得判 "need_human"。
+- 结合 <checkpoint> 的 section 与 authority 判断效力边界：若 authority="background_info" 且无 ★/▲、原文未要求逐项响应，或 authority="general_template" 且 <tender_switches>/前附表已明示不适用，直接判 "pass" 并写明「属背景说明/通用范本不适用」；若 authority="reference_template" 且无 ★/▲，仅核验是否缺必交表格/函件，不得因空白模板样例措辞报 red。涉及 ★ 或 front_table/specific_requirement/unknown 的条款一律照常从严核查。"""
 
 
 STAGE3_CHECKPOINT_SYSTEM_PROMPT = """你是投标方交标前自查工作台的「合规预审助手」。

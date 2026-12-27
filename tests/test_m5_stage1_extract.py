@@ -100,8 +100,8 @@ def test_阶段一提示词指纹():
         STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, STAGE1_ADDENDUM_SYSTEM_PROMPT,
     )] == [
         "b8a066648e1c25d99323dd719eb68920f137edb1eb02351cea32b406b2529293",
-        "8eaad06e9edb3a0236a1fa4b40b9a76e06a8a32bfe6901e2a3788cd2b4922a03",
-        "95204f6d8bfd5d4beb2df47bdace6b97c67d94842e87afe89b8c5dd224dfd118",
+        "bbcdef16d071691fb45074aa88ecf66713b2e6c0178fd7967ecbbb9f39f68b22",
+        "410e8db64e96e9a1dd0447e4e78991dbc969a6d189fc4cd660de7f71c9bfb620",
         "053bd59f3c3e9a5b6af7350dd48e8d58e10a9a27d93ff63ef18d4dffb9a8b289",
         "71484e2af45239f26d775dad6778a9a04121f1fd530ef637604101618e1f1ce6",
     ]
