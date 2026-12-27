@@ -262,7 +262,8 @@ def test_分类汇总仍查不一致与超限():
 def test_缺单价数量仍报错(source, unit, qty):
     item = QuoteItemDraft(source_table_type=source, row_type="detail", line_total=D(100),
                           unit_price=unit, quantity=qty)
-    finding, = evaluate_quotes([item], [], {})
+    failed, finding = evaluate_quotes([item], [], {})
+    assert (failed.finding_type, failed.level) == ("check_failed", "red")
     assert "缺少单价或数量" in finding.diff_reason
 
 
@@ -287,7 +288,7 @@ class RunDB:
     def execute(self, sql, args):
         ctx = self.ctx
         if "FROM app.projects" in sql:
-            assert args == (ctx.tenant_id, ctx.project_id)
+            assert args == (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id)
             rows = [dict(bid_deadline="2027-01-31T16:00:00+00:00")]
         elif "FROM app.checkpoints" in sql:
             assert args == (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id)

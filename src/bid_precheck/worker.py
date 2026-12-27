@@ -102,6 +102,7 @@ class FindingDraft:
 class CheckpointReviewResult:
     findings: list[FindingDraft]
     cost_cny: Decimal = Decimal(0)
+    review_trace: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,14 @@ def fake_parse_page(ctx: PageParseContext) -> ParsedPageResult:
     )
 
 
+def unconfigured_check_checkpoint(ctx: JobContext):
+    raise JobPermanentError("系统尚未配置合规核查模型，请联系管理员")
+
+
+def unconfigured_check_quotes(ctx: JobContext):
+    raise JobPermanentError("系统尚未配置合规核查模型，请联系管理员")
+
+
 def fake_check_checkpoint(ctx: JobContext) -> list[FindingDraft]:
     """F3 假要点核查处理器：不调模型，返回空问题列表。"""
     return []
@@ -186,6 +195,13 @@ class JobHandlers:
     prepare_run: Callable[[JobContext], None] | None = None
 
 
+def _quote_requirement(conn, ctx):
+    return conn.execute(
+        "SELECT quote_requirement FROM app.checkpoint_sets WHERE tenant_id=%s AND id=%s",
+        (ctx.tenant_id, ctx.checkpoint_set_id),
+    ).fetchone()["quote_requirement"]
+
+
 def default_worker_id(suffix: str | None = None) -> str:
     base = f"{socket.gethostname()}-{os.getpid()}"
     return f"{base}-{suffix}" if suffix else base
@@ -205,6 +221,7 @@ class ReviewWorker:
         retry_max_delay: float = 30.0,
         handlers: JobHandlers | None = None,
         tender_model_client: ModelClient | None = None,
+        settings: Settings | None = None, storage=None, cache=None,
     ) -> None:
         if not worker_id or not worker_id.strip():
             worker_id = default_worker_id()
@@ -221,16 +238,25 @@ class ReviewWorker:
         self.heartbeat_seconds = heartbeat_seconds
         self.retry_base_delay = retry_base_delay
         self.retry_max_delay = retry_max_delay
-        self.handlers = handlers or JobHandlers()
+        self.handlers = handlers or JobHandlers(
+            check_checkpoint=unconfigured_check_checkpoint, check_quotes=unconfigured_check_quotes,
+        )
 
+        self.settings, self.storage, self.cache = settings, storage, cache
         self.tender_model_client = tender_model_client
         self._tender_first = False
 
     def run_once(self) -> bool:
-        """两队列均检查过期任务，每次最多新领一条，下次优先另一队列。"""
+        """三队列回收过期任务，每次最多领取一条。"""
         reaped = self._reap_one()
         with self.db.pool.connection() as conn:
             expired = conn.execute("SELECT * FROM app.reap_one_expired_tender_job()").fetchone()
+            purge_expired = conn.execute("SELECT * FROM app.reap_one_expired_purge_job()").fetchone()
+            purge = conn.execute("SELECT * FROM app.dequeue_purge_job(%s,%s)",
+                                 (self.worker_id, self.lease_seconds)).fetchone()
+        if purge:
+            self._execute_purge(purge["tenant_id"], purge["job_id"])
+            return True
         for tender in (self._tender_first, not self._tender_first):
             if tender:
                 with self.db.pool.connection() as conn:
@@ -251,7 +277,72 @@ class ReviewWorker:
                 job_id, tenant_id = claimed
                 self._execute_claimed_job(tenant_id, job_id)
             return True
-        return reaped or expired is not None
+        return reaped or expired is not None or purge_expired is not None
+
+    def _execute_purge(self, tenant, job_id):
+        from .purge import StorageCleanupError, purge_project_physical
+        from .storage import ObjectStorage
+
+        owner = (tenant, job_id, self.worker_id)
+        lease = """tenant_id=%s AND id=%s AND worker_id=%s AND status='running'
+                   AND lease_expires_at > clock_timestamp()"""
+        with self.db.tenant_tx(tenant) as conn:
+            job = conn.execute(f"SELECT * FROM app.purge_jobs WHERE {lease}", owner).fetchone()
+        if not job:
+            return
+        attempt = job["attempt_count"]
+        owner = (*owner, attempt)
+        lease += " AND attempt_count=%s"
+        stop = threading.Event()
+
+        def heartbeat():
+            while not stop.wait(self.heartbeat_seconds):
+                try:
+                    with self.db.tenant_tx(tenant) as conn:
+                        if not conn.execute(
+                            f"""UPDATE app.purge_jobs SET heartbeat_at=now(),
+                                lease_expires_at=now()+make_interval(secs=>%s) WHERE {lease}""",
+                            (self.lease_seconds, *owner),
+                        ).rowcount:
+                            return
+                except Exception as exc:
+                    log_sanitized_error(logger, "清理续租失败", str(job_id), exc)
+                    return
+
+        thread = threading.Thread(target=heartbeat, daemon=True)
+        thread.start()
+        error = None
+        try:
+            settings = self.settings or Settings()
+            receipt = purge_project_physical(settings, self.storage or ObjectStorage(settings),
+                                             tenant, job["project_id"], worker_db=self.db, cache=self.cache)
+            if not receipt["verified_zero_residuals"]:
+                error = "清理复查仍有残留"
+        except Exception as exc:
+            log_sanitized_error(logger, "结标物理清理未完成", str(job_id), exc)
+            error = f"物理清理未完成（{type(exc).__name__}）"
+            receipt = exc.stats if isinstance(exc, StorageCleanupError) else {}
+        finally:
+            stop.set()
+            thread.join()
+        # 重试汇总已提交的删除数，剩余数只认本次复查。
+        previous = job["receipt_json"]
+        if receipt:
+            for layer, info in receipt.items():
+                if isinstance(info, dict) and "deleted" in info:
+                    info["deleted"] += previous.get(layer, {}).get("deleted", 0)
+            receipt["storage_deleted_count"] = receipt["storage"]["deleted"]
+        else:
+            receipt = previous
+        status = "completed" if not error else "failed" if attempt >= job["max_attempts"] else "pending"
+        delay = min(self.retry_max_delay or 30, max(1, self.retry_base_delay) * 2 ** (attempt - 1))
+        with self.db.tenant_tx(tenant) as conn:
+            conn.execute(
+                f"""UPDATE app.purge_jobs SET status=%s, worker_id=NULL, lease_expires_at=NULL,
+                     available_at=now()+make_interval(secs=>%s), receipt_json=%s, last_error=%s,
+                     finished_at=CASE WHEN %s THEN now() END WHERE {lease}""",
+                (status, delay if status == "pending" else 0, Jsonb(receipt), error, status != "pending", *owner),
+            )
 
     def run_forever(
         self,
@@ -264,6 +355,8 @@ class ReviewWorker:
         while not stop_event.is_set():
             try:
                 did_work = self.run_once()
+                if not did_work and self.cache is not None:
+                    self.cache.sweep_expired()
             except Exception as exc:
                 log_sanitized_error(logger, f"Worker 主循环异常 worker_id={self.worker_id}", "worker-loop", exc)
                 stop_event.wait(backoff)
@@ -437,7 +530,8 @@ class ReviewWorker:
                     conn.execute(
                         "SELECT 1 FROM app.tender_lot_limits "
                         "WHERE tenant_id = %s AND checkpoint_set_id = %s "
-                        "AND COALESCE(max_ceiling_price, budget_amount) IS NOT NULL LIMIT 1",
+                        "AND (COALESCE(max_ceiling_price, budget_amount, min_abnormal_price) IS NOT NULL "
+                        "OR jsonb_array_length(unit_price_limits_json)>0) LIMIT 1",
                         (tenant_id, run["checkpoint_set_id"]),
                     ).fetchone()
                     is not None
@@ -774,16 +868,18 @@ class ReviewWorker:
     def _validate_quotes_in_tx(
         conn: Connection, ctx: JobContext, items: list[QuoteItemDraft], findings: list[FindingDraft]
     ) -> list[str]:
-        from .quote_engine import resolve_lot_codes
+        from .quote_engine import has_price_limit, resolve_lot_codes
 
         # 在报价任务自己的事务内兜底，不能让最后提交的要点任务替它承担失败。
         limits = conn.execute(
-            "SELECT lot_code FROM app.tender_lot_limits WHERE tenant_id = %s "
-            "AND checkpoint_set_id = %s AND COALESCE(max_ceiling_price, budget_amount) IS NOT NULL",
+            "SELECT lot_code,budget_amount,max_ceiling_price,min_abnormal_price,unit_price_limits_json "
+            "FROM app.tender_lot_limits WHERE tenant_id=%s AND checkpoint_set_id=%s",
             (ctx.tenant_id, ctx.checkpoint_set_id),
         ).fetchall()
         codes, limits_by_code = resolve_lot_codes(items, limits)
-        missing = set(limits_by_code)
+        missing = {code for code, limit in limits_by_code.items() if has_price_limit(limit)}
+        requirement = _quote_requirement(conn, ctx)
+        has_summary = False
         docs = {r["id"]: r["page_count"] for r in conn.execute(
             "SELECT id, page_count FROM app.documents WHERE tenant_id = %s AND batch_id = %s",
             (ctx.tenant_id, ctx.bid_batch_id),
@@ -801,8 +897,9 @@ class ReviewWorker:
             if item.line_total is None or not Decimal(item.line_total).is_finite():
                 raise ValueError("总价标为提取成功但缺少有效金额")
             if item.source_table_type == "bid_summary":
+                has_summary = True
                 missing.discard(code)
-        if (failed_total or missing) and not any(
+        if (failed_total or missing or (not has_summary and requirement != "not_applicable")) and not any(
             f.checkpoint_id is None and f.finding_type == "check_failed" and f.level == "red"
             for f in findings
         ):
@@ -1211,6 +1308,7 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
         plan_page_cluster_batches, review_checkpoint_batch, review_single_checkpoint,
         should_use_full_bid_prefix, skip_retrieval,
     )
+    from .stage1_extractor import resolve_effective_switches
     from .stage3_segment_scan import fuse_three_way, scan_bid_segments
 
     parse = make_native_parse_handler(storage, cache, settings, vlm_client=vlm_client)
@@ -1362,17 +1460,20 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                 else:
                     unreadable_pages.append(row["page_no"])
             projects = conn.execute(
-                "SELECT bid_deadline,outline_json FROM app.projects WHERE tenant_id=%s AND id=%s",
-                (ctx.tenant_id, ctx.project_id),
+                """SELECT bid_deadline,outline_json,s.tender_switches_json FROM app.projects p
+                     JOIN app.checkpoint_sets s ON p.tenant_id=s.tenant_id AND p.id=s.project_id
+                    WHERE p.tenant_id=%s AND p.id=%s AND s.id=%s""",
+                (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id),
             ).fetchall()
             project = projects[0] if projects else {}
             outline = project.get("outline_json")
             switches = outline.get("tender_switches") if isinstance(outline, dict) else None
+            switches = project.get("tender_switches_json") or switches
             checkpoints = []
             full_bid = settings.stage3_full_bid_prefix_enabled and should_use_full_bid_prefix(
                 pages, max_pages=settings.stage3_full_bid_max_pages, max_chars=settings.stage3_full_bid_max_chars,
             )
-            if settings.stage3_batch_review_enabled or (pages and not full_bid and (scan or embedding_client)):
+            if switches or settings.stage3_batch_review_enabled or (pages and not full_bid and (scan or embedding_client)):
                 rows = conn.execute(
                     """SELECT id,lineage_id,code,summary,category,severity,content_hash,structured_spec_json
                          FROM app.checkpoints
@@ -1380,6 +1481,7 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                           AND status <> 'deprecated' ORDER BY code,id""",
                     (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id),
                 ).fetchall()
+                switches = resolve_effective_switches(switches, rows)
                 checkpoints = [row for row in rows if not skip_retrieval(row)]
         check_stop(ctx)
         run = RunReview(pages, unreadable_pages, project.get("bid_deadline"), switches, full_bid)
@@ -1545,17 +1647,23 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                 tender_switches=run.switches, emit_manual=False, all_pages=run.pages,
                 unreadable_pages=run.unreadable_pages, cache_key=run.cache_key,
                 red_pass_recheck=settings.stage3_red_pass_recheck_enabled,
+                propagate_recheck_errors=ctx.attempt_count < ctx.max_attempts,
             )
             if settings.stage3_batch_review_enabled:
                 review = single_flight(ctx, run, options)
             else:
                 pages = run.pages if run.full_bid else retrieve(ctx, run, cp, {})
                 check_stop(ctx)
-                review = review_single_checkpoint(cp, pages, **options)
+
+                def charge(amount):
+                    ctx.cost_cny += amount
+
+                review = review_single_checkpoint(cp, pages, **options, on_cost=charge, should_stop=ctx.should_stop)
             return replace(review, cost_cny=review.cost_cny + scan_cost)
 
     def check_quotes(ctx):
         with db.tenant_tx(ctx.tenant_id) as conn:
+            requirement = _quote_requirement(conn, ctx)
             pages = conn.execute(
                 """SELECT p.document_id,p.page_no,p.extracted_text,p.page_content_sha256,pr.bid_deadline
                      FROM app.documents d JOIN app.document_pages p
@@ -1584,7 +1692,7 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
         items, findings, cost = extract_and_evaluate_quotes(
             pages, limits, tenant_id=ctx.tenant_id, model_client=model_client,
             on_cost=charge, should_stop=ctx.should_stop,
-            reasoning_effort=settings.stage3_quote_reasoning_effort,
+            reasoning_effort=settings.stage3_quote_reasoning_effort, quote_requirement=requirement,
         )
         deadline = pages[0].get("bid_deadline") if pages else None
         if deadline and not ctx.should_stop():
@@ -1619,7 +1727,13 @@ def run_worker_pool(
 
     stop_event = stop_event or threading.Event()
     cache = None
+    storage = None
+    configured = bool((settings.llm_api_key or "").strip())
     if handlers is None:
+        if not configured and settings.app_env == "prod" and not settings.worker_parse_only:
+            from .app import UnsafeConfigError
+
+            raise UnsafeConfigError("系统尚未配置合规核查模型，请联系管理员")
         from .pdf_cache import PdfDiskCache
         from .pdf_parser import make_native_parse_handler
         from .storage import ObjectStorage
@@ -1631,7 +1745,10 @@ def run_worker_pool(
             max_bytes=settings.pdf_cache_max_bytes,
             ttl_seconds=settings.pdf_cache_ttl_seconds,
         )
-        handlers = JobHandlers(parse_page=make_native_parse_handler(storage, cache, settings))
+        handlers = JobHandlers(
+            parse_page=make_native_parse_handler(storage, cache, settings),
+            check_checkpoint=unconfigured_check_checkpoint, check_quotes=unconfigured_check_quotes,
+        )
 
     db = Database(
         settings.worker_conninfo(),
@@ -1642,7 +1759,7 @@ def run_worker_pool(
     model_client = vlm_client = embedding_client = None
     db.open()
     try:
-        if (settings.llm_api_key or "").strip():
+        if configured and not settings.worker_parse_only:
             model_client = OpenAICompatibleModelClient(settings)
             if cache is not None:  # 显式传入的处理器优先
                 config = settings.effective_vlm_config()
@@ -1666,7 +1783,7 @@ def run_worker_pool(
                 retry_base_delay=settings.worker_retry_base_delay_seconds,
                 retry_max_delay=settings.worker_retry_max_delay_seconds,
                 handlers=handlers,
-                tender_model_client=model_client,
+                tender_model_client=model_client, settings=settings, storage=storage, cache=cache,
             )
             for i in range(settings.worker_concurrency)
         ]

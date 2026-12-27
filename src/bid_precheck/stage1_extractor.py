@@ -700,14 +700,55 @@ def lot_values(row: dict) -> dict:
     return values
 
 
-def _info_diff(item, originals, texts, limits, deadline):
+_SWITCH_WORD = r"不允许|不接受|不支持|禁止|不得|不准|允许|接受|支持|可以"
+_SWITCH_SUBJECT = r"进口(?:产品|设备|货物)?|联合体"
+_SWITCH_DECLARATION = re.compile(
+    rf"(?P<verb>{_SWITCH_WORD})(?:任何形式的?|投标人|供应商|采购|提供|使用|采用|以|投报|投标|为|本项目|的)*"
+    rf"(?P<subject>{_SWITCH_SUBJECT})"
+    rf"|(?P<topic>{_SWITCH_SUBJECT})(?:投标|参与投标|参加投标)?[：:]?(?P<answer>{_SWITCH_WORD})"
+)
+
+
+def resolve_effective_switches(switches, checkpoints):
+    """分包或正文出现反例时，项目级约定不足以直接排除检查。"""
+    if not isinstance(switches, dict) or not switches:
+        return switches
+    effective = dict(switches)
+    for cp in checkpoints:
+        if cp.get("status") == "deprecated":
+            continue
+        spec = cp.get("structured_spec_json") or {}
+        for text in (cp.get("summary"), spec.get("requirement")):
+            if not isinstance(text, str):
+                continue
+            for clause in re.split(r"[，,。；;\n]", re.sub(r"[ \t]", "", text)):
+                if re.search(r"(若|如果|如|(?<!应)当|假设|是否).{0,12}(允许|接受|禁止|进口|联合体)", clause):
+                    continue
+                for match in _SWITCH_DECLARATION.finditer(clause):
+                    subject = match["subject"] or match["topic"]
+                    key = "allow_import" if subject.startswith("进口") else "allow_consortium"
+                    value = "yes" if (match["verb"] or match["answer"]) in ("允许", "接受", "支持", "可以") else "no"
+                    if effective.get(key) in ("yes", "no") and effective[key] != value:
+                        effective[key] = "unknown"
+    return effective
+
+
+def _info_diff(item, originals, texts, limits, deadline, switches):
     key = item.source_doc_id, item.source_page
     if not _matches(item.quote, texts.get(key, "")):
         return None
     data = item.model_dump(mode="json", exclude={"old_value", "new_value"})
     data["file_name"] = originals[key].file_name
     value = item.new_value
-    if item.field == "bid_deadline":
+    if item.field == "tender_switches":
+        try:
+            patch = TenderSwitchesDraft.model_validate(value).model_dump(exclude_unset=True)
+        except ValidationError:
+            return None
+        if not patch.keys() - {"evidence_summary"}:
+            return None
+        data.update(old_value={k: switches.get(k, "unknown") for k in patch}, new_value=patch)
+    elif item.field == "bid_deadline":
         iso = value.get("iso_datetime")
         raw = value.get("raw_text")
         parsed = None
@@ -743,6 +784,7 @@ def _info_diff(item, originals, texts, limits, deadline):
 def extract_addendum_diff(
     addendum_pages: Iterable[TenderPageInput], *, base_checkpoints: list[dict],
     base_lot_limits: list[dict], current_bid_deadline: datetime | None,
+    base_tender_switches: dict | None = None,
     tenant_id: UUID | str, model_client: ModelClient,
     should_stop: Callable[[], bool] = lambda: False,
     on_progress: Callable[[int, int], None] | None = None,
@@ -764,7 +806,8 @@ def extract_addendum_diff(
                                lot_code=cp.get("lot_code") or first.get("lot_code") or "DEFAULT",
                                is_star_clause=cp.get("is_star_clause", first.get("is_star_clause", False)))
     limits = {_normalized(row["lot_code"]): lot_values(row) for row in base_lot_limits}
-    context = json.dumps({"当前截标时间": current_bid_deadline.isoformat() if current_bid_deadline else None,
+    switches = base_tender_switches or {}
+    context = json.dumps({"当前项目约定": switches, "当前截标时间": current_bid_deadline.isoformat() if current_bid_deadline else None,
                           "分包限价": list(limits.values()), "当前有效要点": list(active.values())},
                          ensure_ascii=False)
 
@@ -785,8 +828,10 @@ def extract_addendum_diff(
                               AddendumExtractionOutput, "stage1_addendum_diff"):
         for item in out.diff_items:
             if item.kind == "project_info":
-                data = _info_diff(item, originals, texts, limits, current_bid_deadline)
-                if data:
+                data = _info_diff(item, originals, texts, limits, current_bid_deadline, switches)
+                if data and item.field == "tender_switches":
+                    merged.setdefault((item.field, json.dumps(data["new_value"], sort_keys=True)), data)
+                elif data:
                     merged.setdefault((item.field, data["new_value"].get("lot_code")), data)
                 continue
             refs = []

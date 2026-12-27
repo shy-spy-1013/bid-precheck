@@ -277,7 +277,7 @@ def _pdf():
 def test_共用解析器_拆解只计图片费不切片(tmp_path, settings, readable):
     pdf = tmp_path / "tender.pdf"
     pdf.write_bytes(_pdf())
-    cache = SimpleNamespace(acquire=lambda *args: nullcontext(pdf))
+    cache = SimpleNamespace(acquire=lambda *args, **kwargs: nullcontext(pdf))
     answer = dict(readable=True, extracted_text=TEXT) if readable else dict(readable=False, unreadable_reason="模糊")
     model = FakeModelClient(settings, json.dumps(answer), prompt_tokens=4)
     embeddings = Mock(wraps=FakeEmbeddingClient())
@@ -374,7 +374,7 @@ def test_像素指纹与扫描页路由(tmp_path, settings):
     assert digest(original) == digest(changed)
     assert digest(original, True, False) != digest(changed, True, False)
 
-    cache = SimpleNamespace(acquire=lambda *args: nullcontext(pdf))
+    cache = SimpleNamespace(acquire=lambda *args, **kwargs: nullcontext(pdf))
     ctx = SimpleNamespace(tenant_id="t", should_stop=lambda: False,
                           page=dict(PAGE, sha256="x", storage_path="x"))
     with pytest.raises(PageFastFail):
@@ -615,6 +615,7 @@ def test_非输出错误不触发额外重试(review):
 def test_报价两次失败后工作线程只结算两笔(settings):
     db, conn = Mock(), Mock()
     db.tenant_tx.return_value = nullcontext(conn)
+    conn.execute.return_value.fetchone.return_value = {"quote_requirement": "required"}
     conn.execute.return_value.fetchall.side_effect = [[PAGE], LIMITS, []]
     model = FakeModelClient(settings, "{}", prompt_tokens=3)
     handlers = make_stage3_handlers(db, None, None, settings, model_client=model)
@@ -767,6 +768,7 @@ def test_清单与缺总价红灯并存且指纹独立(settings):
     db, conn = Mock(), Mock()
     db.tenant_tx.return_value = nullcontext(conn)
     checkpoints = [dict(CP, code="A", summary="说明页\n签名", structured_spec_json={"scope": "manual_seal"})]
+    conn.execute.return_value.fetchone.return_value = {"quote_requirement": "required"}
     conn.execute.return_value.fetchall.side_effect = [[], LIMITS, checkpoints]
     handlers = make_stage3_handlers(db, None, None, settings, model_client=None)
     ctx = Mock(cost_cny=D(0), should_stop=lambda: False)
@@ -980,6 +982,8 @@ def test_处理器事务边界与原生坐标(settings, tmp_path):
 
         def execute(self, sql, args):
             assert active
+            if "SELECT quote_requirement" in sql:
+                return SimpleNamespace(fetchone=lambda: {"quote_requirement": "required"})
             if "FROM app.checkpoints" in sql:
                 rows = [CP]
             else:
@@ -1008,7 +1012,7 @@ def test_处理器事务边界与原生坐标(settings, tmp_path):
 
     pdf = tmp_path / "scan.pdf"
     pdf.write_bytes(_pdf())
-    cache = SimpleNamespace(acquire=lambda *args: nullcontext(pdf))
+    cache = SimpleNamespace(acquire=lambda *args, **kwargs: nullcontext(pdf))
     ctx = JobContext(
         tenant_id=uuid4(), project_id=uuid4(), bid_batch_id=uuid4(), checkpoint_set_id=uuid4(),
         run_id=uuid4(), job_id=uuid4(), target_id=uuid4(), job_type="parse_page", attempt_count=1,
@@ -1197,9 +1201,11 @@ def test_附属表独立核算与正常段合并():
             PART, replace(INCLUDED, item_name="不另计价")]
     assert not evaluate_quotes(rows, MIN_LIMITS, {})
     assert not evaluate_quotes([TOTAL, PART, INCLUDED], MIN_LIMITS, {})
-    assert not evaluate_quotes([PART, INCLUDED, MAIN], [dict(lot_code="DEFAULT", min_abnormal_price=D(80))], {})
+    failed, = evaluate_quotes([PART, INCLUDED, MAIN], [dict(lot_code="DEFAULT", min_abnormal_price=D(80))], {})
+    assert (failed.finding_type, failed.level) == ("check_failed", "red")
     # 没有其他主表或一览表总价时，唯一的标记段仍按主表核验低价。
-    f, = evaluate_quotes([PART, INCLUDED], [dict(lot_code="DEFAULT", min_abnormal_price=D(80))], {})
+    failed, f = evaluate_quotes([PART, INCLUDED], [dict(lot_code="DEFAULT", min_abnormal_price=D(80))], {})
+    assert (failed.finding_type, failed.level) == ("check_failed", "red")
     assert "低价" in f.diff_reason
 
 
@@ -1474,6 +1480,7 @@ def test_报价任务读取分项限价并保留红灯证据(settings):
     conn, db = Mock(), Mock()
     db.tenant_tx.return_value = nullcontext(conn)
     limits = [dict(LIMITS[0], unit_price_limits_json=[dict(item_name="交换机", max_unit_price_yuan="44")])]
+    conn.execute.return_value.fetchone.return_value = {"quote_requirement": "required"}
     conn.execute.return_value.fetchall.side_effect = [[PAGE], limits, []]
     detail = dict(ROW, source_table_type="price_breakdown", row_type="detail",
                   item_name="交换机", unit_price="45", quantity="2")
@@ -1482,7 +1489,7 @@ def test_报价任务读取分项限价并保留红灯证据(settings):
     ctx = SimpleNamespace(tenant_id=uuid4(), project_id=uuid4(), bid_batch_id=uuid4(), checkpoint_set_id=uuid4(),
                           cost_cny=D(0), should_stop=lambda: False)
     finding, = handlers.check_quotes(ctx).findings
-    assert "unit_price_limits_json" in conn.execute.call_args_list[1].args[0]
+    assert "unit_price_limits_json" in conn.execute.call_args_list[2].args[0]
     sql, args = conn.execute.call_args.args
     assert "FROM app.checkpoints" in sql and "status <> 'deprecated'" in sql
     assert args == (ctx.tenant_id, ctx.checkpoint_set_id)
@@ -1497,7 +1504,7 @@ def test_四要素分流不查库也不调用模型(settings, scope, reminder):
     checkpoint = dict(CP, structured_spec_json={"scope": scope})
     direct = review_single_checkpoint(checkpoint, [PAGE], tenant_id="t", model_client=None)
     handlers = make_stage3_handlers(None, None, None, settings, model_client=None, embedding_client=object())
-    ctx = Mock(checkpoint=checkpoint, cost_cny=D(0), should_stop=lambda: False)
+    ctx = Mock(attempt_count=1, max_attempts=3, checkpoint=checkpoint, cost_cny=D(0), should_stop=lambda: False)
     worker_result = handlers.check_checkpoint(ctx)
     assert worker_result.cost_cny == 0 and not worker_result.findings
     assert direct.cost_cny == 0
@@ -1509,7 +1516,7 @@ def test_四要素分流不查库也不调用模型(settings, scope, reminder):
 
 
 @pytest.mark.parametrize("counter,expected", [
-    (TEXT, "red"), (None, "red"), ("未曾出现的证书名称", None), ("pass", None), ("need_human", None),
+    (TEXT, "red"), (None, "red"), ("未曾出现的证书名称", "need_human"), ("pass", None), ("need_human", "need_human"),
 ])
 def test_红线反方复核只接受已核实引文或缺失类(settings, counter, expected):
     requests = []
@@ -1537,7 +1544,7 @@ def test_红线反方复核只接受已核实引文或缺失类(settings, counte
     assert result.cost_cny == D(".009")
     assert [f.level for f in result.findings] == ([expected] if expected else [])
     if expected:
-        assert len(result.findings[0].evidence_refs_json) == int(counter is not None)
+        assert len(result.findings[0].evidence_refs_json) == int(counter == TEXT)
 
 
 @pytest.mark.parametrize("reason,severity,attempts", [
@@ -1556,7 +1563,7 @@ def test_反方触发边界及二次格式失败保留初审(settings, reason, s
     result = review_single_checkpoint(dict(CP, severity=severity), [PAGE], tenant_id="t", red_pass_recheck=True,
                                       model_client=FakeModelClient(settings, respond, prompt_tokens=2))
     assert len(calls) == attempts and result.cost_cny == D(".002") * attempts
-    assert not result.findings
+    assert [(f.finding_type, f.level) for f in result.findings] == ([("check_failed", "red")] if attempts == 3 else [])
 
 
 @pytest.mark.parametrize("proof,enabled,reason,recheck", [
@@ -1658,15 +1665,17 @@ def test_Worker按项目透传总开关并兼容旧大纲(settings, outline, mon
     from bid_precheck import stage3_reviewer
 
     settings.stage3_llm_segment_scan_enabled = False
-    ctx = Mock(checkpoint=CP, cost_cny=D(0), should_stop=lambda: False)
+    ctx = Mock(attempt_count=1, max_attempts=3, checkpoint=CP, cost_cny=D(0), should_stop=lambda: False)
     db, conn = Mock(), Mock()
     db.tenant_tx.side_effect = lambda tenant: nullcontext(conn)
 
     def execute(sql, args):
         if "FROM app.projects" in sql:
             assert "outline_json" in sql and "bid_deadline" in sql
-            assert args == (ctx.tenant_id, ctx.project_id)
+            assert args == (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id)
             return Mock(fetchall=lambda: [dict(bid_deadline="2027-01-01", outline_json=outline)])
+        if "FROM app.checkpoints" in sql:
+            return Mock(fetchall=lambda: [CP])
         return Mock(fetchall=lambda: [dict(PAGE, parse_status="ok")])
 
     conn.execute.side_effect = execute
@@ -1691,7 +1700,7 @@ def test_Worker整轮批算向量和项目元数据(settings, monkeypatch, caplo
     settings.stage3_llm_segment_scan_enabled = False
     settings.stage3_low_risk_reasoning_effort = "none"
     stop = Event()
-    ctx = Mock(cost_cny=D(0), should_stop=stop.is_set)
+    ctx = Mock(attempt_count=1, max_attempts=3, cost_cny=D(0), should_stop=stop.is_set)
     rows = [dict(CP, id=uuid4(), summary=f"营业执照有效期{i}", severity="commercial",
                  structured_spec_json={"scope": "in_bid"}) for i in range(12)]
     rows[1]["severity"] = "format"
@@ -1708,6 +1717,7 @@ def test_Worker整轮批算向量和项目元数据(settings, monkeypatch, caplo
             outline = {"tender_switches": {"allow_import": "yes"}}
             return Mock(fetchall=lambda: [dict(bid_deadline="2027-01-01", outline_json=outline)])
         if "FROM app.checkpoints" in sql:
+            assert args == (ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id)
             return Mock(fetchall=lambda: rows + extra)
         assert "app.document_pages" in sql
         return Mock(fetchall=lambda: [PAGE])
@@ -1738,7 +1748,7 @@ def test_Worker整轮批算向量和项目元数据(settings, monkeypatch, caplo
     for row in [rows[0], rows[1], rows[2], rows[-1], extra[0]]:
         ctx.checkpoint = row
         handlers.check_checkpoint(ctx)
-    assert loads == [(ctx.tenant_id, ctx.project_id)]
+    assert loads == [(ctx.tenant_id, ctx.project_id, ctx.checkpoint_set_id)]
     assert batches == [[r["summary"] for r in rows[:10]], [r["summary"] for r in rows[10:]]]
     assert [r.reasoning_effort for r in calls] == ["none", "none", None, None, "none"]
     assert all('bid_deadline="2027-01-01"' in r.user_prompt and 'allow_import="yes"' in r.user_prompt
@@ -1824,7 +1834,7 @@ def test_全书概览两页相同首行仍保留扫描标题():
 def test_Worker缓存全书概览并隔离不可读正文(settings):
     settings.stage3_batch_review_enabled = False
     settings.stage3_llm_segment_scan_enabled = False
-    ctx = Mock(checkpoint=CP, cost_cny=D(0), should_stop=lambda: False)
+    ctx = Mock(attempt_count=1, max_attempts=3, checkpoint=CP, cost_cny=D(0), should_stop=lambda: False)
     db, conn = Mock(), Mock()
     db.tenant_tx.side_effect = lambda tenant: nullcontext(conn)
     loads, prompts = [], []
@@ -2009,6 +2019,9 @@ def test_跨页规则排除旧值无关数字和不同单位(settings, requireme
 ])
 def test_跨页核查复核顺序和兼容回退(settings, kwargs, level):
     findings = _numeric_review(settings, DELIVERY, "总计划工期为75天", **kwargs)
+    if kwargs.get("counter") == "broken":
+        failed, *findings = findings
+        assert (failed.finding_type, failed.level) == ("check_failed", "red")
     assert [f.level for f in findings] == ([level] if level else [])
     if kwargs.get("status") == "gap":
         assert findings[0].diff_reason == "已响应"
@@ -2040,7 +2053,7 @@ def test_Worker跨页兜底不扩展模型检索页(settings):
                                evidence_refs=[dict(doc_id=str(DOC), page=2, quote=approved)]))
 
     handlers = make_stage3_handlers(db, None, None, settings, model_client=FakeModelClient(settings, respond))
-    ctx = Mock(checkpoint=dict(CP, summary=DELIVERY), cost_cny=D(0), should_stop=lambda: False)
+    ctx = Mock(attempt_count=1, max_attempts=3, checkpoint=dict(CP, summary=DELIVERY), cost_cny=D(0), should_stop=lambda: False)
     f, = handlers.check_checkpoint(ctx).findings
     request, = requests
     assert approved in request.user_prompt and conflict not in request.user_prompt
@@ -2284,7 +2297,8 @@ def test_统一周期分段不跨小计且附属表也能识别():
 
 @pytest.mark.parametrize("factors", [[1, 1, 12, 12], [12, 12, 6, 6], [12] * 8 + [3, 3], [12], [12, 12, 11]])
 def test_统一周期证据不足或混合时保留常规重算(factors):
-    f, = evaluate_quotes(_period_rows(factors), [], {})
+    failed, f = evaluate_quotes(_period_rows(factors), [], {})
+    assert (failed.finding_type, failed.level) == ("check_failed", "red")
     assert f.finding_type == "quote_math" and f"单价汇总 {2 * len(factors)}元" in f.diff_reason
 
 
@@ -2394,6 +2408,7 @@ def test_证照过期报价任务读取同轮已报问题并保留全书证据(s
              dict(PAGE, page_no=8, extracted_text="证书有效期至2023年5月1日")]
     existing = dict(finding_type="compliance_gap", level="red", diff_reason="证书已失效",
                     evidence_refs_json=[dict(bid_doc_id=str(DOC), bid_page=2)])
+    conn.execute.return_value.fetchone.return_value = {"quote_requirement": "not_applicable"}
     conn.execute.return_value.fetchall.side_effect = [pages, [], [], [existing]]
     handlers = make_stage3_handlers(db, None, None, settings, model_client=None)
     ctx = SimpleNamespace(tenant_id=uuid4(), project_id=uuid4(), bid_batch_id=uuid4(), checkpoint_set_id=uuid4(),
@@ -2639,8 +2654,15 @@ def test_批量反方缺号只补反方且计费(settings, mode):
     result = review_checkpoint_batch(cps, [PAGE], tenant_id="t", red_pass_recheck=True,
                                      model_client=FakeModelClient(settings, respond, prompt_tokens=3))
     assert result.recheck_batch_calls == {"one": 0, "broken": 2}.get(mode, 1)
-    assert result.recheck_fallback_count == {"one": 0, "broken": 2}.get(mode, 1)
+    assert result.recheck_fallback_count == {"one": 0, "broken": 0}.get(mode, 1)
     assert result.fallback_single_count == 0 and result.cost_cny == len(requests)*D(".003")
+    if mode == "broken":
+        assert len(requests) == 3 and len(result.results) == 2
+        for review in result.results.values():
+            finding, = review.findings
+            assert (finding.finding_type, finding.level) == ("check_failed", "red")
+            assert review.review_trace["error"] == "ModelOutputError"
+        return
     assert requests[-1].purpose == "stage3_checkpoint_recheck" and ">要点1</checkpoint>" in requests[-1].user_prompt
     assert all(r.user_prompt.partition("<sent_scope")[0] == requests[0].user_prompt.partition("<sent_scope")[0]
                and r.system_prompt == requests[0].system_prompt for r in requests)
@@ -2904,14 +2926,14 @@ def test_集成_Worker整书三条合审零扫描零向量且费用只记一次(
 
 
 @pytest.mark.parametrize("error", [ModelTransientError, ModelPermanentError])
-def test_旧单审保留初审而批次上抛服务错误(settings, error):
+def test_反方临时失败重试永久失败保留初审并报未完成(settings, error):
     row = _batch_row(1)
     del row["cid"]
     model = Mock()
     success = FakeModelClient(settings, json.dumps(row), prompt_tokens=5)
     model.call.side_effect = [success.call(ModelRequest("t", "s", "u", CheckpointReviewOutput)), error()]
     result = review_single_checkpoint(CP, [PAGE], tenant_id="t", model_client=model, red_pass_recheck=True)
-    assert result.cost_cny == D(".005") and not result.findings
+    assert result.cost_cny == D(".005") and result.findings[0].finding_type == "check_failed"
 
     attempts, costs = [], []
 
@@ -2923,8 +2945,8 @@ def test_旧单审保留初审而批次上抛服务错误(settings, error):
 
     model.call.side_effect = call
     if error is ModelPermanentError:
-        with pytest.raises(error):
-            review_bid_checkpoints([CP], [PAGE], tenant_id="t", model_client=model, on_cost=costs.append)
+        result = review_bid_checkpoints([CP], [PAGE], tenant_id="t", model_client=model, on_cost=costs.append)
+        assert result.results_by_cp_id[str(CP["id"])].findings[0].finding_type == "check_failed"
         assert len(attempts) == 2 and sum(costs) == D(".005")
     else:
         result = review_bid_checkpoints([CP], [PAGE], tenant_id="t", model_client=model, on_cost=costs.append)
@@ -2956,3 +2978,160 @@ def test_批审与单审重试都耗尽费用无重计(settings):
         with pytest.raises(ModelOutputError) as err:
             review_checkpoint_batch(_batch_cps(), [PAGE], tenant_id="t", model_client=model, on_cost=callback)
         assert err.value.cost_cny + sum(costs) == D(".024")
+
+
+COLD_TEXT = "我方承诺全程冷链运输，温度记录仪于中标后另行采购"
+COLD_CASES = [
+    ("literal", "gap", COLD_TEXT, "red"),
+    ("summary", "gap", "该投标人尚未配备温控设备", "need_human"),
+    ("absent", "gap", None, "red"),
+    ("human", "need_human", COLD_TEXT, "need_human"),
+    ("broken", None, None, "red"),
+    ("agree", "pass", COLD_TEXT, None),
+]
+
+
+def _cold_response(req, doc, status, quote):
+    counter = req.purpose.endswith("_recheck")
+    if counter and status is None:
+        return "broken"
+    text = quote if counter else COLD_TEXT
+    answer = dict(status=status if counter else "pass", diff_reason="温控设备待核对" if counter else "冷链已承诺",
+                  evidence_refs=[dict(doc_id=str(doc), page=1, quote=text)] if text else [])
+    if req.response_model is CheckpointBatchReviewOutput:
+        return _batch_json(*(dict(answer, cid=f"C{i:02}") for i in (1, 2)))
+    return json.dumps(answer)
+
+
+@pytest.mark.parametrize("case,status,quote,level", COLD_CASES)
+@pytest.mark.parametrize("batch", [False, True])
+def test_冷链单审与批审保留初判和异议(settings, case, status, quote, level, batch):
+    calls = []
+    pages = [dict(PAGE, page_no=1, extracted_text=COLD_TEXT)]
+    model = FakeModelClient(settings, lambda req: calls.append(req.purpose) or _cold_response(req, DOC, status, quote),
+                            prompt_tokens=1)
+    opts = dict(tenant_id="t", model_client=model, red_pass_recheck=True)
+    cps = [dict(cp, summary="冷链运输需有温控设备") for cp in _batch_cps(2)]
+    if batch:
+        result = review_checkpoint_batch(cps, pages, **opts)
+        answers = list(result.results.values())
+        assert len(answers) == 2
+        assert result.recheck_fallback_count == (2 if case == "summary" else 0)
+        assert calls.count("stage3_checkpoint_recheck") == result.recheck_fallback_count
+    else:
+        result = review_single_checkpoint(cps[0], pages, **opts)
+        answers = [result]
+    assert len(calls) == (3 if case == "broken" else 4 if batch and case == "summary" else 2)
+    assert result.cost_cny == D(".001") * len(calls)
+    for answer in answers:
+        trace = answer.review_trace
+        assert trace["initial"]["status"] == "pass" and trace["initial"]["diff_reason"] == "冷链已承诺"
+        if case == "broken":
+            assert trace["error"] == "ModelOutputError"
+        else:
+            assert trace["counter"]["status"] == status
+        if level is None:
+            assert not answer.findings
+            continue
+        f, = answer.findings
+        assert f.level == level and f.finding_type == ("check_failed" if case == "broken" else "compliance_gap")
+        if case == "summary":
+            assert "初审通过" in f.diff_reason and "温控设备" in f.diff_reason
+            assert "引文未能自动核实，请人工核对原文" in f.diff_reason
+        assert len(f.evidence_refs_json) == int(case in ("literal", "human", "broken"))
+
+
+@pytest.mark.parametrize("case,status,quote,level", COLD_CASES + [
+    ("outage", None, None, "red"), ("recover", "pass", COLD_TEXT, None),
+])
+def test_集成_冷链反方从队列到执行回执(client, data, superuser, worker_db, settings, case, status, quote, level):
+    login(client, "a_biz")
+    ids = data["ids"]
+    pid = _new_project(client)["id"]
+    tender = _create_sealed_batch(client, pid, "tender_init", [1])
+    cp = _seed_checkpoint_set(superuser, ids["ta"], pid, tender["id"], ids["ua_biz"],
+                              checkpoints_spec=[("C1", "red", "冷链运输须有温控设备")])
+    batch = _create_sealed_batch(client, pid, "bid", [1])
+    doc = superuser.execute("SELECT id FROM app.documents WHERE batch_id=%s", (batch["id"],)).fetchone()["id"]
+    attempts = []
+
+    def reply(req):
+        if req.purpose.endswith("_recheck"):
+            attempts.append(req.purpose)
+            if case == "outage" or (case == "recover" and len(attempts) == 1):
+                raise ModelTransientError("模拟服务中断")
+        return _cold_response(req, doc, status, quote)
+
+    settings.stage3_batch_review_enabled = case != "recover"
+    handlers = make_stage3_handlers(worker_db, None, None, settings, model_client=FakeModelClient(settings, reply))
+    handlers.parse_page = lambda _: ParsedPageResult("native", "c"*64, COLD_TEXT, [])
+    rid = client.post(f"/api/projects/{pid}/review-runs", json=dict(
+        bid_batch_id=batch["id"], checkpoint_set_id=cp["id"], entry_mode="formal")).json()["id"]
+    _drain(ReviewWorker(worker_db, handlers=handlers))
+    url = f"/api/review-runs/{rid}"
+    results = client.get(url + "/results").json()
+    receipt = results["execution_receipt"]
+    assert results["run"]["status"] == "completed"
+    assert receipt == client.get(url).json()["execution_receipt"] == results["run"]["execution_receipt"]
+    assert receipt["quotes_status"] == "not_applicable" and not receipt["quotes_items_count"]
+    failed = case in ("outage", "broken")
+    assert receipt["incomplete_check"] is receipt["zero_executed"] is failed
+    assert receipt["checkpoints_failed"] == int(failed) and receipt["checkpoints_checked"] == int(not failed)
+    assert [(f["finding_type"], f["level"]) for f in results["findings"]] == (
+        [("check_failed" if failed else "compliance_gap", level)] if level else [])
+    if failed:
+        assert "初审通过，但反方复核未能完成" in results["findings"][0]["diff_reason"]
+    job = superuser.execute("SELECT attempt_count,max_attempts FROM app.review_jobs WHERE run_id=%s AND job_type='check_checkpoint'",
+                            (rid,)).fetchone()
+    assert job["attempt_count"] == (job["max_attempts"] if case == "outage" else 2 if case == "recover" else 1)
+    assert len(attempts) == (2 if case == "broken" else job["attempt_count"])
+
+
+@pytest.mark.parametrize("requirement", ["required", "unknown", "not_applicable"])
+@pytest.mark.parametrize("limits", [[], LIMITS, [dict(lot_code="A", budget_amount=D(100))],
+                                    [dict(lot_code="A", min_abnormal_price=D(1))],
+                                    [dict(lot_code="A", unit_price_limits_json=[{"item_name": "设备", "max_unit_price_yuan": 1}])]])
+def test_报价页提空三态与限价优先(settings, requirement, limits):
+    calls = []
+    model = FakeModelClient(settings, lambda req: calls.append(req) or '{"items":[]}')
+    items, findings, _ = extract_and_evaluate_quotes([PAGE], limits, tenant_id="t", model_client=model,
+                                                      quote_requirement=requirement)
+    skip = requirement == "not_applicable" and not limits
+    assert not items and len(calls) == int(not skip)
+    assert [(f.finding_type, f.level, f.diff_reason) for f in findings] == (
+        [] if skip else [("check_failed", "red", "系统未完成核查，请人工核对")])
+
+
+def test_部分包缺总价和全表低置信均报红():
+    limits = [dict(lot_code="A", budget_amount=D(100)), dict(lot_code="B", min_abnormal_price=D(1))]
+    rows = [replace(TOTAL, lot_code=k) for k in ("A", "B")]
+    assert not evaluate_quotes(rows, limits, {})
+    for invalid in (rows[:1], [replace(r, extract_status="low_confidence") for r in rows],
+                    [rows[0], replace(rows[1], source_table_type="price_breakdown")]):
+        f, = evaluate_quotes(invalid, limits, {})
+        assert (f.finding_type, f.level, f.diff_reason) == ("check_failed", "red", "系统未完成核查，请人工核对")
+
+
+@pytest.mark.parametrize("batch", [True, False])
+@pytest.mark.parametrize("declared,conflict,effective,expected", [
+    ("no", False, "no", []), ("yes", False, "yes", ["need_human"]),
+    ("no", True, "unknown", ["need_human"]),
+])
+def test_Worker优先使用本版约定且分包冲突不放行(settings, batch, declared, conflict, effective, expected):
+    settings.stage3_batch_review_enabled = batch
+    cp = dict(CP, code="CP-1", category="技术要求", summary="进口产品须附授权书",
+              structured_spec_json={"condition": "若本项目允许进口产品"})
+    ctx = JobContext(uuid4(), uuid4(), uuid4(), "check_checkpoint", cp["id"], 1, 3, uuid4(), uuid4(),
+                     False, Event(), Event(), checkpoint=cp, project_id=uuid4())
+    conn, db = Mock(), Mock()
+    db.tenant_tx.side_effect = lambda _: nullcontext(conn)
+    extra = dict(cp, id=uuid4(), summary="分包B允许进口产品", structured_spec_json={"scope": "non_bid_rule"})
+    project = dict(tender_switches_json={"allow_import": declared},
+                   outline_json={"tender_switches": {"allow_import": "yes" if declared == "no" else "no"}})
+    conn.execute.return_value.fetchall.side_effect = [[PAGE], [project], [cp, extra] if conflict else [cp]]
+    requests = []
+    model = FakeModelClient(settings, lambda req: requests.append(req) or '{"status":"pass","diff_reason":"前提不适用"}')
+    result = make_stage3_handlers(db, None, None, settings, model_client=model).check_checkpoint(ctx)
+    assert [f.level for f in result.findings] == expected
+    assert len(requests) == 1 and f'allow_import="{effective}"' in requests[0].user_prompt
+    assert project["tender_switches_json"]["allow_import"] == declared

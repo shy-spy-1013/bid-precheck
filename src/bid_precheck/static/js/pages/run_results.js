@@ -4,7 +4,7 @@ import {
 } from "../api.js";
 import {
   closeDialog, DRILL_NOTICE, esc, findingLevels, formatBeijingTime, openDialog,
-  PREVIEW_NOTICE, runStatusBadge, scrollToSection, toast, visitSource,
+  PREVIEW_NOTICE, runStatusBadge, purgeReceipt, executionReceipt, scrollToSection, toast, visitSource,
 } from "../ui.js";
 
 const actions = {
@@ -57,8 +57,11 @@ function quoteRow(row) {
     <td data-label="读取情况">${row.extract_status === "ok" ? "已读取" : `<span class="pill failed">${row.extract_status === "low_confidence" ? "读取存疑" : "读取失败"}</span>`}</td></tr>`;
 }
 
-function quoteCard({ lot_limits = [], quote_items = [], findings, checkpoint_set, project }) {
+function quoteCard({ lot_limits = [], quote_items = [], findings, checkpoint_set, project, run }) {
   if (project.purged_at) return '<div class="banner subdued">报价明细已随结标清理隐藏</div>';
+  if (run.execution_receipt?.quotes_status === "not_applicable") {
+    return '<div class="banner subdued">本版要点表已确认无需报价。</div>';
+  }
   const lots = new Map();
   for (const item of [...lot_limits, ...quote_items]) {
     if (!lots.has(item.lot_code)) lots.set(item.lot_code, { rows: [] });
@@ -114,7 +117,7 @@ function highlightedText(result, boxes) {
 function mountViewer(host, data, signal, state) {
   const docs = data.bid_documents;
   if (data.project.purged_at || !docs.length) {
-    host.innerHTML = `<h2>投标文件原文</h2>${data.project.purged_at ? "原文件已清理" : "本轮暂无文件"}
+    host.innerHTML = `<h2>投标文件原文</h2>${data.project.purged_at ? "原文件已隐藏" : "本轮暂无文件"}
       <button disabled>打开原始 PDF</button>`;
     return {};
   }
@@ -380,6 +383,7 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
 
   function draw(data) {
     const { run, project, checkpoint_set, findings, bid_documents: docs } = data;
+    run.execution_receipt ??= data.execution_receipt;
     const purged = Boolean(project.purged_at), drill = project.is_drill || run.is_drill;
     const locked = run.checkpoint_set_was_locked_at_submit;
     const writable = !purged && !drill && run.status === "completed";
@@ -393,8 +397,9 @@ export async function renderRunResultsPage(root, projectId, runId, signal = curr
       <div class="page-head"><h1>交标前检查结果</h1><a href="${path}">检查进度与逐页读取明细 →</a></div>
       ${drill ? `<div class="banner drill">${DRILL_NOTICE}</div>` : !locked ?
         '<div class="banner warn-box">要点表未经人工锁定：本轮依据的是提交时自动冻结的草稿版本，结果仅供参考</div>' : ""}
-      ${purged ? '<div class="banner subdued">项目已做结标清理，原文件与敏感明细已删除，仅保留结论与处理记录</div>' : ""}
+      ${purgeReceipt(project)}
       ${data.page_history_unavailable ? '<div class="banner warn-box">这批投标文件已重新读取，无法还原当时的逐页原文</div>' : ""}
+      ${executionReceipt(run.execution_receipt, purged)}
       <section class="panel result-summary">
         <div class="stage-actions">${runStatusBadge(run)}<b>要点表第 ${esc(checkpoint_set.version_no)} 版 · ${locked ? "已锁定" : "未锁定"}</b>
           <span>提交时间 ${esc(formatBeijingTime(run.submitted_at))}</span>

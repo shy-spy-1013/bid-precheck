@@ -29,9 +29,9 @@ INSERT INTO app.checkpoints (id, tenant_id, project_id, checkpoint_set_id, linea
    gen_random_uuid(), 'CP-001', '资质', 'yellow', '具备等保三级测评资质', repeat('1', 64), false, '[{"page": 1}]', 'locked'),
   ('b0000000-0000-0000-0000-000000000040', 'b0000000-0000-0000-0000-000000000000', 'b0000000-0000-0000-0000-000000000002', 'b0000000-0000-0000-0000-000000000030',
    gen_random_uuid(), 'CP-001', '资质', 'red', '乙的红线要点', repeat('2', 64), false, '[{"page": 1}]', 'locked');
-UPDATE app.checkpoint_sets SET status = 'locked', locked_by = 'a0000000-0000-0000-0000-000000000001', locked_at = now()
+UPDATE app.checkpoint_sets SET quote_requirement='not_applicable', status = 'locked', locked_by = 'a0000000-0000-0000-0000-000000000001', locked_at = now()
  WHERE id = 'a0000000-0000-0000-0000-000000000030';
-UPDATE app.checkpoint_sets SET status = 'locked', locked_by = 'b0000000-0000-0000-0000-000000000001', locked_at = now()
+UPDATE app.checkpoint_sets SET quote_requirement='not_applicable', status = 'locked', locked_by = 'b0000000-0000-0000-0000-000000000001', locked_at = now()
  WHERE id = 'b0000000-0000-0000-0000-000000000030';
 
 -- ---------- 一、prepare_run 任务约束与完成前校验 ----------

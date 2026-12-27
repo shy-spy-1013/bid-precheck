@@ -18,6 +18,7 @@ from .. import audit
 from ..authz import load_review_run, pages_reprocessed, require_project_role
 from ..identity import Identity, current_identity
 from ..page_errors import public_page_error
+from ..stage3_reviewer import manual_scope
 
 router = APIRouter(prefix="/api")
 
@@ -33,9 +34,74 @@ class NewReviewRun(BaseModel):
     entry_mode: Literal["formal", "skip_stage1", "drill"]
 
 
+def attach_execution_receipts(conn, tenant, runs):
+    """任务成功只说明已写回，还需排除自检、不适用和写回的核查失败。"""
+    if not runs:
+        return
+    ids = [r["id"] for r in runs]
+    receipts = {}
+    for row in conn.execute(
+        """SELECT r.id,s.quote_requirement,j.status,p.purged_at,
+               EXISTS (SELECT 1 FROM app.tender_lot_limits l WHERE l.tenant_id=s.tenant_id
+                 AND l.checkpoint_set_id=s.id AND (COALESCE(l.max_ceiling_price,l.budget_amount,l.min_abnormal_price)
+                 IS NOT NULL OR jsonb_array_length(l.unit_price_limits_json)>0)) AS limited,
+               EXISTS (SELECT 1 FROM app.review_findings f WHERE f.tenant_id=r.tenant_id AND f.run_id=r.id
+                       AND f.checkpoint_id IS NULL AND f.finding_type='check_failed') AS failed,
+               q.items,q.has_summary
+             FROM app.review_runs r JOIN app.checkpoint_sets s ON s.tenant_id=r.tenant_id AND s.id=r.checkpoint_set_id
+             JOIN app.projects p ON p.tenant_id=r.tenant_id AND p.id=r.project_id
+             LEFT JOIN app.review_jobs j ON j.tenant_id=r.tenant_id AND j.run_id=r.id AND j.job_type='check_quotes'
+             CROSS JOIN LATERAL (
+               SELECT count(*) AS items, bool_or(source_table_type='bid_summary'
+                      AND row_type IN ('grand_total','lot_total') AND extract_status='ok') AS has_summary
+                 FROM app.quote_items WHERE tenant_id=r.tenant_id AND run_id=r.id
+             ) q WHERE r.tenant_id=%s AND r.id=ANY(%s::uuid[])""", (tenant, ids),
+    ):
+        status = row["status"] or "not_queued"
+        if row["failed"]:
+            status = "failed"
+        elif status == "succeeded":
+            if row["quote_requirement"] == "not_applicable" and not row["limited"] and not row["items"]:
+                status = "not_applicable"
+            # 结标清理会删除报价行。历史核查是否失败仍以任务及保留的全局问题为准。
+            elif not row["has_summary"] and row["purged_at"] is None:
+                status = "failed"
+        receipts[row["id"]] = dict(
+            checkpoints_total=0, checkpoints_checked=0, checkpoints_failed=0,
+            checkpoints_manual_checklist=0, checkpoints_not_applicable=0,
+            quotes_status=status, quotes_requirement=row["quote_requirement"], quotes_items_count=row["items"],
+        )
+    for cp in conn.execute(
+        """SELECT r.id,c.summary,c.structured_spec_json,j.status,
+               EXISTS (SELECT 1 FROM app.review_findings f WHERE f.tenant_id=r.tenant_id AND f.run_id=r.id
+                        AND f.checkpoint_id=c.id AND f.finding_type='check_failed') AS failed
+           FROM app.review_runs r JOIN app.checkpoints c ON c.tenant_id=r.tenant_id AND c.checkpoint_set_id=r.checkpoint_set_id
+           LEFT JOIN app.review_jobs j ON j.tenant_id=r.tenant_id AND j.run_id=r.id
+                AND j.job_type='check_checkpoint' AND j.target_id=c.id
+           WHERE r.tenant_id=%s AND r.id=ANY(%s::uuid[]) AND c.status<>'deprecated'""", (tenant, ids),
+    ):
+        receipt = receipts[cp["id"]]
+        receipt["checkpoints_total"] += 1
+        if cp["failed"] or cp["status"] == "failed":
+            receipt["checkpoints_failed"] += 1
+        elif (cp["structured_spec_json"] or {}).get("scope") == "non_bid_rule":
+            receipt["checkpoints_not_applicable"] += 1
+        elif manual_scope(cp):
+            receipt["checkpoints_manual_checklist"] += 1
+        elif cp["status"] == "succeeded":
+            receipt["checkpoints_checked"] += 1
+    for run in runs:
+        r = run["execution_receipt"] = receipts[run["id"]]
+        r["zero_executed"] = not r["checkpoints_checked"] and r["quotes_status"] != "succeeded"
+        covered = r["checkpoints_checked"] + r["checkpoints_not_applicable"] + r["checkpoints_manual_checklist"]
+        r["incomplete_check"] = (covered < r["checkpoints_total"] or r["zero_executed"]
+                                 or r["quotes_status"] not in ("succeeded", "not_applicable"))
+
+
 def _run_payload(row: dict) -> dict:
     return {
         "id": row["id"],
+        "execution_receipt": row["execution_receipt"],
         "project_id": row["project_id"],
         "is_drill": row["is_drill"],
         "checkpoint_set_id": row["checkpoint_set_id"],
@@ -129,6 +195,7 @@ def create_review_run(
             "INSERT INTO app.review_jobs (tenant_id, run_id, job_type, target_id) VALUES (%s, %s, 'prepare_run', %s)",
             (identity.tenant_id, row["id"], row["id"]),
         )
+        attach_execution_receipts(conn, identity.tenant_id, [row])
     return _run_payload(row)
 
 
@@ -149,6 +216,7 @@ def list_review_runs(
             """,
             (identity.tenant_id, project_id),
         ).fetchall()
+        attach_execution_receipts(conn, identity.tenant_id, rows)
     return [_run_payload(r) for r in rows]
 
 
@@ -231,6 +299,7 @@ def get_review_run(
             elif row["level"] in findings_summary:
                 findings_summary[row["level"]] += row["n"]
 
+        attach_execution_receipts(conn, identity.tenant_id, [run])
     payload = _run_payload(run)
     payload["pages"] = {
         "total": total_pages,
@@ -267,6 +336,7 @@ def cancel_review_run(
         if run["status"] in ("completed", "failed"):
             raise HTTPException(409, "检查已经结束，无法取消")
         if run["status"] == "cancelled" or run["cancel_requested_at"] is not None:
+            attach_execution_receipts(conn, identity.tenant_id, [run])
             return _run_payload(run)
 
         row = conn.execute(
@@ -280,4 +350,5 @@ def cancel_review_run(
         ).fetchone()
         if not run["is_drill"]:
             audit.write(conn, identity, run["project_id"], "review_run", run_id, "cancel")
+        attach_execution_receipts(conn, identity.tenant_id, [row])
     return _run_payload(row)

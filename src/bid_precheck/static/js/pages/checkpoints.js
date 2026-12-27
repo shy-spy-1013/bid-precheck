@@ -1,7 +1,7 @@
 import {
   addCheckpoint, confirmPendingCheckpoints, copyCheckpointSetDraft, currentPageSignal, editCheckpoint, getCheckpointSet,
   getDocumentPage, getDocumentUrl, getProject, listBatches, listCheckpointSets,
-  listTenderExtractions, lockCheckpointSet,
+  listTenderExtractions, lockCheckpointSet, setQuoteRequirement,
 } from "../api.js";
 import { bindDeadline, checkpointSetBadge, deadlinePrompt, esc, toast, visitSource } from "../ui.js";
 
@@ -55,7 +55,13 @@ function versionHtml(set, writable) {
     ? `${confirmButton}<button id="lockSet" class="primary" ${reason ? "disabled" : ""}>锁定整表（以这一版为准）</button>
       ${reason ? `<span class="hint">${reason}</span>` : ""}`
     : '<button id="copySet">复制为新版继续修改</button>';
+  const labels = { required: "需要报价", unknown: "尚不确定", not_applicable: "无需报价" };
+  const value = set.quote_requirement || "required";
+  const quote = writable && set.status === "draft"
+    ? `<select id="quoteRequirement">${options(labels, value)}</select>` : labels[value];
   return `<div class="stage-actions">${checkpointSetBadge(set)}
+      <label>报价要求 ${quote}</label>
+      <span class="hint">有预算或限价时仍须核对报价。</span>
       <span>共 ${active.length} 条有效要点 · 已确认 ${active.length - pending} 条 · 待确认 ${pending} 条</span>
       ${writable ? action : "只读"}</div>`;
 }
@@ -239,7 +245,7 @@ export async function renderCheckpointsPage(root, projectId, ctx, signal = curre
        '<p class="sub">暂无符合条件的要点。</p>');
     filters.querySelectorAll("select").forEach(el => { el.disabled = Boolean(editing); });
     if (editing) {
-      root.querySelectorAll('#lockSet, #confirmAllPending, #addCheckpoint, .card-actions button')
+      root.querySelectorAll('#quoteRequirement, #lockSet, #confirmAllPending, #addCheckpoint, .card-actions button')
         .forEach(button => { button.disabled = true; });
     }
     find("#addCheckpoint")?.addEventListener("click", () => {
@@ -253,6 +259,11 @@ export async function renderCheckpointsPage(root, projectId, ctx, signal = curre
         ? `确认将当前 ${confirmable} 条待确认要点标为「已确认」？另有 ${needsFix} 条标为需先编辑修改，不会自动确认。`
         : `确认将当前 ${confirmable} 条待确认要点全部标为「已确认」？建议先重点核对废标红线与限价信息。`;
       if (window.confirm(prompt)) return save(() => confirmPendingCheckpoints(set.id, set.lock_version, signal));
+    });
+    find("#quoteRequirement")?.addEventListener("change", event => {
+      const value = event.target.value;
+      event.target.value = set.quote_requirement || "required";
+      if (!busy && !editing) return save(() => setQuoteRequirement(set.id, set.lock_version, value, signal));
     });
     find("#lockSet")?.addEventListener("click", () =>
       save(() => lockCheckpointSet(set.id, set.lock_version, signal)));

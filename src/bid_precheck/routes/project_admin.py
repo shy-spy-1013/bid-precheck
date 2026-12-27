@@ -1,6 +1,5 @@
 """项目成员管理与负责人确认结标清理。"""
 
-import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -11,10 +10,7 @@ from pydantic import BaseModel
 from .. import audit
 from ..authz import NOT_FOUND, require_project_role
 from ..identity import Identity, current_identity
-from ..purge import StorageCleanupError, purge_project_physical
-from ..tracing import current_span, log_sanitized_error
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 Member = Annotated[Identity, Depends(current_identity)]
 ADMIN = frozenset({"admin"})
@@ -44,7 +40,7 @@ def _lock_project(conn: Connection, user: Identity, pid: UUID) -> dict:
     # 必须在拿到锁之后查权限，防止等待期间已被移出或降级。
     require_project_role(conn, user, pid, ADMIN)
     if project["purged_at"] is not None:
-        raise HTTPException(409, "项目已完成结标清理")
+        raise HTTPException(409, "项目已标记清理，当前只读")
     return project
 
 
@@ -160,13 +156,6 @@ def purge(project_id: UUID, body: Purge, request: Request, user: Member) -> dict
         if not project["is_drill"]:
             audit.write(conn, user, project_id, "project", project_id, "data_purge", reason="结标清理原文件与敏感内容")
 
-    # 先提交只读标记，任何后续失败都不能让项目恢复可写。
-    try:
-        stats = purge_project_physical(state.settings, state.storage, *key)
-    except Exception as exc:
-        trace = current_span()
-        log_sanitized_error(logger, "结标物理清理未完成", trace.trace_id if trace else "-", exc)
-        stats = exc.stats if isinstance(exc, StorageCleanupError) else dict(
-            storage_deleted_count=0, db_cleanup=None, legacy_quote_rows=None, physical_cleanup_pending=True,
-        )
-    return {"project_id": project_id, **mark, **stats}
+        conn.execute("INSERT INTO app.purge_jobs (tenant_id,project_id) VALUES (%s,%s)", key)
+    return {"project_id": project_id, **mark, "purge_status": "pending", "purge_receipt": {},
+            "physical_cleanup_pending": True}

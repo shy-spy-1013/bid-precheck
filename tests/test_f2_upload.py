@@ -495,7 +495,7 @@ def test_结标清理后不能建批次上传封存放弃删除或取链接(clie
     ):
         assert r.status_code == 409 and "结标清理" in r.json()["detail"], r.request.url.path
     link = client.get(f'/api/documents/{doc["id"]}/url')
-    assert link.status_code == 410 and link.json()["detail"] == "项目已做结标清理，原文件已删除"
+    assert link.status_code == 410 and link.json()["detail"] == "项目已标记结标清理，原文件不可访问"
     sign.assert_not_called()
     assert audit_actions(superuser, doc["id"]) == ["upload"]
     assert superuser.execute("SELECT status FROM app.document_batches WHERE id = %s",

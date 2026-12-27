@@ -14,7 +14,7 @@ from pydantic import AwareDatetime, TypeAdapter, ValidationError, model_validato
 from .. import audit
 from ..authz import NOT_FOUND, require_project_role
 from ..stage1_extractor import PRICES, _normalized, compute_content_hash, lot_values
-from ..stage1_prompts import NonEmpty, PositiveMoney
+from ..stage1_prompts import NonEmpty, PositiveMoney, TenderSwitchesDraft
 from ..tender_worker import BASE_SUPERSEDED, NO_BASE_SET, PROPOSAL_EXISTS
 from .stage1 import JOB, SET, Input, Member, _cancel_job, _job, _project, _public_job
 
@@ -63,6 +63,7 @@ class Decision(Input):
     decision: Literal["accept", "reject", "parse_error"]
     corrected_bid_deadline: AwareDatetime | None = None
     corrected_lot_limit: Correction | None = None
+    corrected_tender_switches: TenderSwitchesDraft | None = None
 
 
 class Apply(Input):
@@ -195,13 +196,28 @@ def _decide(items, choices):
         raise HTTPException(422, "请为每条变更选择一次处理方式")
     deadline = None
     changes = {}
+    switch_changes = {}
     for item in items:
         choice = by_id[item["item_id"]]
         item["user_decision"] = choice.decision
         if choice.decision == "reject" or item["kind"] != "project_info":
             continue
         correction = choice.decision == "parse_error"
-        if item["field"] == "bid_deadline":
+        if item["field"] == "tender_switches":
+            try:
+                value = choice.corrected_tender_switches if correction else TenderSwitchesDraft.model_validate(item["new_value"])
+            except ValidationError:
+                raise HTTPException(422, "请核对项目约定后重新填写") from None
+            patch = value.model_dump(exclude_unset=True) if value else {}
+            if not patch.keys() - {"evidence_summary"}:
+                raise HTTPException(422, "请手填正确的项目约定")
+            if any(k != "evidence_summary" and k in switch_changes and switch_changes[k] != v
+                   for k, v in patch.items()):
+                raise HTTPException(422, "同一项目约定有不同的变更，请核对后选择")
+            if correction:
+                item["corrected_tender_switches"] = patch
+            switch_changes.update(patch)
+        elif item["field"] == "bid_deadline":
             if correction:
                 deadline = choice.corrected_bid_deadline
                 if not deadline:
@@ -231,7 +247,7 @@ def _decide(items, choices):
             prices["max_ceiling_price"] = high
             changes[code] = dict(lot_code=code, source_doc_id=item["source_doc_id"],
                                  source_page=item["source_page"], **prices)
-    return deadline, changes
+    return deadline, changes, switch_changes
 
 
 def _revised_points(points, items, limits, changed):
@@ -282,12 +298,16 @@ def _revised_points(points, items, limits, changed):
     return list(by_lineage.values())
 
 
-def _new_set(conn, tenant, proposal, changes):
+def _new_set(conn, tenant, proposal, changes, switch_changes):
     pid, sid = proposal["project_id"], proposal["base_checkpoint_set_id"]
     args = tenant, sid
     base = conn.execute(
-        """SELECT quote_correction_rules_json FROM app.checkpoint_sets
-           WHERE tenant_id=%s AND id=%s AND project_id=%s AND status<>'superseded' FOR UPDATE""", (*args, pid),
+        """SELECT s.quote_correction_rules_json,s.quote_requirement,
+                  COALESCE(NULLIF(s.tender_switches_json,'{}'),
+                           CASE WHEN jsonb_typeof(p.outline_json->'tender_switches')='object'
+                                THEN p.outline_json->'tender_switches' END,'{}') AS switches
+           FROM app.checkpoint_sets s JOIN app.projects p ON p.tenant_id=s.tenant_id AND p.id=s.project_id
+           WHERE s.tenant_id=%s AND s.id=%s AND s.project_id=%s AND s.status<>'superseded' FOR UPDATE OF s""", (*args, pid),
     ).fetchone()
     if not base:
         raise HTTPException(409, BASE_SUPERSEDED)
@@ -300,9 +320,10 @@ def _new_set(conn, tenant, proposal, changes):
     points = _revised_points(conn.execute(POINTS, args).fetchall(), proposal["diff_items_json"], limits, changed)
     conn.execute("UPDATE app.checkpoint_sets SET status='superseded' WHERE tenant_id=%s AND id=%s", args)
     new = conn.execute(
-        f"""INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json)
-            VALUES (%s,%s,%s,%s) RETURNING {SET}""",
-        (tenant, pid, proposal["addendum_batch_id"], Jsonb(base["quote_correction_rules_json"])),
+        f"""INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json,
+            tender_switches_json,quote_requirement) VALUES (%s,%s,%s,%s,%s,%s) RETURNING {SET}""",
+        (tenant, pid, proposal["addendum_batch_id"], Jsonb(base["quote_correction_rules_json"]),
+         Jsonb({**base["switches"], **switch_changes}), base["quote_requirement"]),
     ).fetchone()
     with conn.cursor() as cur:
         cur.executemany(
@@ -330,8 +351,8 @@ def apply_proposal(proposal_id: UUID, body: Apply, request: Request, user: Membe
         proposal = _proposal(conn, user, proposal_id, write=True)
         pid = proposal["project_id"]
         items = proposal["diff_items_json"]
-        deadline, changes = _decide(items, body.decisions)
-        new = _new_set(conn, tenant, proposal, changes)
+        deadline, changes, switch_changes = _decide(items, body.decisions)
+        new = _new_set(conn, tenant, proposal, changes, switch_changes)
         if deadline:
             deadline = conn.execute(
                 "UPDATE app.projects SET bid_deadline=%s WHERE tenant_id=%s AND id=%s RETURNING bid_deadline",

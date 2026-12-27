@@ -76,12 +76,16 @@ class _CacheEntry:
     size: int
     last_used: float
     refcount: int = 0
+    project_id: UUID | None = None
+    delete_on_release: bool = False
 
 
 @dataclass
 class _InflightState:
     event: threading.Event = field(default_factory=threading.Event)
     error: BaseException | None = None
+    project_id: UUID | None = None
+    delete_on_release: bool = False
 
 
 class PdfDiskCache:
@@ -188,6 +192,7 @@ class PdfDiskCache:
         document_id: UUID,
         sha256: str,
         storage_path: str,
+        project_id: UUID | None = None,
     ) -> Iterator[Path]:
         """获取本地 PDF 路径；并发缺页时仅下载一次，使用期间受引用计数保护不被淘汰。"""
         key = self._cache_key(tenant_id, document_id, sha256)
@@ -207,6 +212,7 @@ class PdfDiskCache:
                 entry = self._entries.get(key)
                 if entry is not None:
                     if entry.path.exists():
+                        entry.project_id = entry.project_id or project_id
                         entry.refcount += 1
                         entry.last_used = now
                         acquired_entry = entry
@@ -216,9 +222,10 @@ class PdfDiskCache:
                 if acquired_entry is None:
                     existing = self._inflight.get(key)
                     if existing is not None:
+                        existing.project_id = existing.project_id or project_id
                         wait_state = existing
                     else:
-                        my_state = _InflightState()
+                        my_state = _InflightState(project_id=project_id)
                         self._inflight[key] = my_state
 
             if acquired_entry is not None:
@@ -250,7 +257,8 @@ class PdfDiskCache:
 
             with self._mu:
                 now = self._clock()
-                entry = _CacheEntry(path=final_path, size=size, last_used=now, refcount=1)
+                entry = _CacheEntry(path=final_path, size=size, last_used=now, refcount=1,
+                                    project_id=my_state.project_id, delete_on_release=my_state.delete_on_release)
                 self._entries[key] = entry
                 self._inflight.pop(key, None)
                 my_state.event.set()
@@ -263,21 +271,44 @@ class PdfDiskCache:
             with self._mu:
                 acquired_entry.refcount = max(0, acquired_entry.refcount - 1)
                 acquired_entry.last_used = self._clock()
-                if self._closed and acquired_entry.refcount == 0:
-                    self._entries.pop(key, None)
+                if (self._closed or acquired_entry.delete_on_release) and acquired_entry.refcount == 0:
                     acquired_entry.path.unlink(missing_ok=True)
+                    self._entries.pop(key, None)
                     self._release_if_idle_locked()
                 else:
                     self._evict_locked(acquired_entry.last_used)
 
+    def evict_project(self, tenant_id: UUID, project_id: UUID) -> dict:
+        removed = pending = 0
+        with self._mu:
+            for entries in (self._inflight, self._entries):
+                for key, entry in list(entries.items()):
+                    if entry.project_id != project_id or not key.startswith(f"{tenant_id}_"):
+                        continue
+                    entry.delete_on_release = True
+                    if isinstance(entry, _CacheEntry) and not entry.refcount:
+                        entry.path.unlink(missing_ok=True)
+                        del entries[key]
+                        removed += 1
+                    else:
+                        pending += 1
+        return dict(deleted=removed, remaining=pending, ttl_seconds=self.ttl_seconds,
+                    status="pending_release" if pending else "cleared")
+
+    def sweep_expired(self) -> int:
+        with self._mu:
+            before = len(self._entries)
+            self._evict_locked(self._clock())
+            return before - len(self._entries)
+
     def _evict_locked(self, now: float) -> None:
         expired = [
             k for k, e in self._entries.items()
-            if e.refcount == 0 and (now - e.last_used) >= self.ttl_seconds
+            if e.refcount == 0 and (e.delete_on_release or now - e.last_used >= self.ttl_seconds)
         ]
         for k in expired:
-            entry = self._entries.pop(k)
-            entry.path.unlink(missing_ok=True)
+            self._entries[k].path.unlink(missing_ok=True)
+            del self._entries[k]
 
         total = sum(e.size for e in self._entries.values())
         if total <= self.max_bytes:
@@ -289,9 +320,8 @@ class PdfDiskCache:
         for _, k in candidates:
             if total <= self.max_bytes:
                 break
-            entry = self._entries.pop(k)
-            total -= entry.size
-            entry.path.unlink(missing_ok=True)
+            self._entries[k].path.unlink(missing_ok=True)
+            total -= self._entries.pop(k).size
 
     def close(self) -> None:
         with self._mu:

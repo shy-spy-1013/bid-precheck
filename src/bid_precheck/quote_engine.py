@@ -6,12 +6,13 @@ from collections import defaultdict
 from dataclasses import replace
 from decimal import Decimal, localcontext
 from itertools import combinations, groupby
+from typing import Literal
 from uuid import UUID
 
 from .llm_client import ModelClient, ModelOutputError, ModelRequest, wrap_untrusted_document
 from .stage1_prompts import UnitPriceLimitDraft
 from .stage3_prompts import STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT, QuoteExtractOutput
-from .worker import FindingDraft, QuoteItemDraft
+from .worker import CHECK_FAILED_REASON, FindingDraft, QuoteItemDraft
 
 _DIGITS = "零壹贰叁肆伍陆柒捌玖"
 _PLACES = {"仟": 1000, "佰": 100, "拾": 10, "": 1}
@@ -22,7 +23,7 @@ _INCLUDED_SUBTABLE_RE = re.compile(
 _BUNDLE_ROW_RE = re.compile(r"^(?:其余|其他)|(?:共|等)\s*\d+\s*项|打包|一揽子|序号\s*\d+\s*[-–—~至]\s*\d+")
 _LOT_LABEL = r"(?:分包|标段|标包|包)"
 _LOT_NUMERALS = str.maketrans("一二三四五六七八九十", "壹贰叁肆伍陆柒捌玖拾")
-_FAILURE = "系统未完成核查，请人工核对（开标一览表总报价未能可靠读取，无法完成最高限价核验）"
+QuoteRequirement = Literal["required", "not_applicable", "unknown"]
 _KEYWORDS = re.compile("开标一览表|报价一览表|总报价|投标总价|分项报价|报价明细|投标报价|单价|合价|大写|小写")
 
 
@@ -506,10 +507,17 @@ def _lot_finding(code, rows, limit, hashes):
         )
 
 
+def has_price_limit(limit: dict) -> bool:
+    return (_effective_ceiling(limit) is not None or limit.get("min_abnormal_price") is not None
+            or bool(limit.get("unit_price_limits_json") or limit.get("unit_price_limits")))
+
+
 def evaluate_quotes(items: list[QuoteItemDraft], lot_limits: list[dict],
-                    page_hashes: dict[tuple[UUID, int], str]) -> list[FindingDraft]:
+                    page_hashes: dict[tuple[UUID, int], str],
+                    quote_requirement: QuoteRequirement = "required") -> list[FindingDraft]:
     row_codes, limits_by_code = resolve_lot_codes(items, lot_limits)
-    missing = {code for code, limit in limits_by_code.items() if _effective_ceiling(limit) is not None}
+    missing = {code for code, limit in limits_by_code.items() if has_price_limit(limit)}
+    has_summary = False
     failed = []
     lots = defaultdict(list)
     unmatched = {}
@@ -522,10 +530,11 @@ def evaluate_quotes(items: list[QuoteItemDraft], lot_limits: list[dict],
             if row.extract_status != "ok" or row.line_total is None:
                 failed.append(row)
             elif row.source_table_type == "bid_summary":
+                has_summary = True
                 missing.discard(code)
     findings = []
-    if missing or failed:
-        findings.append(FindingDraft("check_failed", "red", _FAILURE,
+    if missing or failed or (not has_summary and quote_requirement != "not_applicable"):
+        findings.append(FindingDraft("check_failed", "red", CHECK_FAILED_REASON,
                                      evidence_refs_json=_refs(failed, page_hashes)))
     with localcontext() as ctx:
         ctx.prec = 50  # 两个 NUMERIC(18,4) 相乘再累加
@@ -579,10 +588,12 @@ def _to_item(draft):
 def extract_and_evaluate_quotes(
     pages: list[dict], lot_limits: list[dict], *, tenant_id: str | UUID,
     model_client: ModelClient, batch_size: int = 4, on_cost=None, should_stop=None,
-    reasoning_effort: str | None = None,
+    reasoning_effort: str | None = None, quote_requirement: QuoteRequirement = "required",
 ) -> tuple[list[QuoteItemDraft], list[FindingDraft], Decimal]:
     if batch_size < 1:
         raise ValueError("每批页数必须为正")
+    if quote_requirement == "not_applicable" and not any(map(has_price_limit, lot_limits)):
+        return [], [], Decimal(0)
     candidates = select_quote_candidate_pages(pages)
     hashes = {(UUID(str(p["document_id"])), p["page_no"]): p["page_content_sha256"] for p in pages}
     items = []
@@ -627,7 +638,7 @@ def extract_and_evaluate_quotes(
     codes, _ = resolve_lot_codes(items, lot_limits)
     items = [replace(item, lot_code=code) if item.lot_code != code else item
              for item, code in zip(items, codes, strict=True)]
-    findings = evaluate_quotes(items, lot_limits, hashes)
+    findings = evaluate_quotes(items, lot_limits, hashes, quote_requirement)
     if invalid_source and not any(f.finding_type == "check_failed" for f in findings):
         findings.append(FindingDraft("check_failed", "red", "系统未完成核查，请人工核对（报价来源页无法核实）"))
     return items, findings, cost

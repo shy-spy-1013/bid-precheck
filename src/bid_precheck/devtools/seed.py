@@ -59,6 +59,7 @@ def unseed(conn: Connection, data: dict) -> None:
             "review_findings",
             "quote_items",
             "review_jobs",
+            "purge_jobs",
             "tender_jobs",
             "review_runs",
             "document_chunks",

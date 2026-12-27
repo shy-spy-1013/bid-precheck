@@ -717,6 +717,30 @@ def _needs_recheck(cp, parsed, has_body_quote):
             )))
 
 
+def _counter_refs(answer, by_key):
+    # 反方推翻初审须有逐字依据，不沿用初审的单字容错。
+    refs = []
+    for ref in answer.evidence_refs:
+        page = by_key.get((str(ref.doc_id), ref.page))
+        if page and ref.quote in (page["extracted_text"] or ""):
+            if location := _evidence(ref, page):
+                refs.append(location)
+    return refs
+
+
+def _review_trace(initial, counter, fallback=None):
+    if counter is None:
+        return None
+    trace = {"initial": initial.model_dump(mode="json")}
+    if fallback is not None:
+        trace["batch_counter"] = fallback.model_dump(mode="json")
+    if isinstance(counter, ModelError):
+        trace["error"] = type(counter).__name__
+    else:
+        trace["counter"] = counter.model_dump(mode="json")
+    return trace
+
+
 def _finalize_parsed_checkpoint(cp, parsed, verified, counter, *, by_key, switches, scan_pages):
     refs, has_body_quote = verified
     reason = None
@@ -728,7 +752,7 @@ def _finalize_parsed_checkpoint(cp, parsed, verified, counter, *, by_key, switch
                 and _excluded_by_switch(condition, switches)):
             return []
         if not refs:
-            if is_low_risk(cp) and (inapplicable or any(
+            if is_low_risk(cp) and ((inapplicable and not condition) or any(
                 (page := by_key.get((str(r.doc_id), r.page))) is not None
                 and not is_toc_page(page["extracted_text"] or "")
                 for r in parsed.evidence_refs
@@ -737,12 +761,27 @@ def _finalize_parsed_checkpoint(cp, parsed, verified, counter, *, by_key, switch
             reason = "未能核实投标文件引文，请人工核对原文。"
         elif not has_body_quote:
             reason = "引文只出现在目录中，请人工核对正文是否已响应。"
-        elif counter is not None:
+        elif counter is not None and not isinstance(counter, ModelError) and counter.status == "pass":
             inapplicable |= "前提不适用" in counter.diff_reason
-            if counter.status == "gap":
-                counter_refs, _ = _verified_refs(counter, by_key)
-                if not counter.evidence_refs or counter_refs:
-                    parsed, refs = counter, counter_refs
+        elif isinstance(counter, ModelError):
+            level = "red" if cp["severity"] == "red" else "need_human"
+            failed = FindingDraft(
+                "check_failed", level, "系统未完成核查，请人工核对（初审通过，但反方复核未能完成）",
+                cp["id"], cp["lineage_id"], cp["summary"], refs,
+                compute_base_fingerprint(cp["content_hash"], refs, "check_failed", level),
+            )
+            # 独立的确定性数值冲突仍须报告，不将复核故障当作冲突依据。
+            if level == "red" and (conflict := _check_cross_page_numeric_guardrail(_requirement(cp), scan_pages)):
+                return [failed, *_build_checkpoint_finding(cp, *conflict, level="red")]
+            return [failed]
+        elif counter is not None and counter.status != "pass":
+            counter_refs = _counter_refs(counter, by_key)
+            if counter.status == "need_human" or (counter.evidence_refs and not counter_refs):
+                reason = f"初审通过，反方异议：{counter.diff_reason}"
+                if len(counter_refs) < len(counter.evidence_refs):
+                    reason += "（引文未能自动核实，请人工核对原文）"
+                return _build_checkpoint_finding(cp, reason, counter_refs)
+            parsed, refs = counter, counter_refs
     if parsed.status == "gap" and parsed.evidence_refs and not refs:
         reason = f"{parsed.diff_reason}（注：引文未能自动核实，请人工核对原文）"
     elif parsed.status != "pass":
@@ -765,11 +804,9 @@ def _single_counter(calls, request, *, propagate_errors=True):
             user_prompt=request.user_prompt + "\n" + STAGE3_RED_PASS_RECHECK_TAIL_PROMPT,
         ))
     except ModelError as exc:
-        # 旧单审保留初审；批次交给编排层区分临时失败与不可重试错误。
-        if propagate_errors and isinstance(exc, (ModelPermanentError, ModelTransientError)):
+        if propagate_errors and isinstance(exc, ModelTransientError):
             raise
-        logging.getLogger(__name__).warning("反方复核不可用，保留初审结果（%s）", type(exc).__name__)
-        return None
+        return exc
 
 
 def review_single_checkpoint(
@@ -804,13 +841,15 @@ def review_single_checkpoint(
         checkpoint, parsed, verified, counter, by_key=by_key, switches=switches,
         scan_pages=pages if all_pages is None else all_pages,
     )
-    return CheckpointReviewResult(findings, calls.cost)
+    return CheckpointReviewResult(findings, calls.cost, _review_trace(parsed, counter))
 
 
 def _batch_answers(calls, request, expected, *, recheck=False):
     try:
         parsed = calls.call(request)
     except ModelOutputError:
+        if recheck:
+            raise
         return {}
     rows = defaultdict(list)
     for row in parsed.results:
@@ -818,7 +857,7 @@ def _batch_answers(calls, request, expected, *, recheck=False):
             rows[row.cid].append(row)
     # 不按返回位置猜归属。无法识别的编号不抵扣任何应审条目。
     return {cid: items[0] for cid, items in rows.items()
-            if len(items) == 1 and (not recheck or items[0].status in ("pass", "gap"))}
+            if len(items) == 1}
 
 
 def review_checkpoint_batch(
@@ -827,7 +866,7 @@ def review_checkpoint_batch(
     all_pages: list[dict] | None = None, unreadable_pages: list[int] | None = None,
     tender_switches: dict | None = None, emit_manual: bool = True,
     cache_key: str | None = None, reasoning_effort: str | None = None,
-    should_stop=None, on_cost=None,
+    should_stop=None, on_cost=None, propagate_recheck_errors: bool = True,
 ) -> BatchReviewResult:
     calls = _ReviewCalls(model_client, should_stop, on_cost)
     results = {}
@@ -839,7 +878,7 @@ def review_checkpoint_batch(
                 red_pass_recheck=red_pass_recheck, all_pages=all_pages, unreadable_pages=unreadable_pages,
                 tender_switches=tender_switches, emit_manual=emit_manual, cache_key=cache_key,
                 reasoning_effort=reasoning_effort, should_stop=should_stop, on_cost=calls.charge,
-                propagate_recheck_errors=True,
+                propagate_recheck_errors=propagate_recheck_errors,
             )
         except ModelOutputError as exc:
             if not on_cost:
@@ -889,13 +928,23 @@ def review_checkpoint_batch(
             candidates[cid] = cp
 
     counters = {}
+    unverified = {}
     recheck_fallback_count = 0
     for chunk in batched(candidates.items(), 3):
         if len(chunk) == 1:
             # 计划内的单条余项直接走下方单审，不计为批审失败回退。
             continue
         group = dict(chunk)
-        rows = _batch_answers(calls, batch_request(group, recheck=True), group, recheck=True)
+        try:
+            rows = _batch_answers(calls, batch_request(group, recheck=True), group, recheck=True)
+        except ModelError as exc:
+            if propagate_recheck_errors and isinstance(exc, ModelTransientError):
+                raise
+            counters.update(dict.fromkeys(group, exc))
+            continue
+        for cid, row in list(rows.items()):
+            if row.status == "gap" and row.evidence_refs and not _counter_refs(row, by_key):
+                unverified[cid] = rows.pop(cid)
         counters.update(rows)
         recheck_fallback_count += len(group) - len(rows)
     for cid, cp in candidates.items():
@@ -904,14 +953,16 @@ def review_checkpoint_batch(
                 tenant_id, STAGE3_CHECKPOINT_SYSTEM_PROMPT, prefix + "\n" + _checkpoint_xml(cp, bid_deadline),
                 response_model=CheckpointReviewOutput, purpose="stage3_checkpoint",
                 cache_key=cache_key, reasoning_effort=reasoning_effort,
-            ))
+            ), propagate_errors=propagate_recheck_errors)
     for cid, answer in answers.items():
         cp = expected[cid]
         findings = _finalize_parsed_checkpoint(
             cp, answer, verified[cid], counters.get(cid), by_key=by_key, switches=switches,
             scan_pages=pages if all_pages is None else all_pages,
         )
-        results[str(cp["id"])] = CheckpointReviewResult(findings)
+        results[str(cp["id"])] = CheckpointReviewResult(
+            findings, review_trace=_review_trace(answer, counters.get(cid), unverified.get(cid)),
+        )
     return BatchReviewResult(results, calls.cost, len(expected) - len(answers),
                              calls.recheck_batch_calls, recheck_fallback_count)
 
@@ -977,7 +1028,7 @@ def review_bid_checkpoints(
                     red_pass_recheck=red_pass_recheck, all_pages=readable, unreadable_pages=unreadable_pages,
                     tender_switches=tender_switches, emit_manual=emit_manual, cache_key=cache_key,
                     reasoning_effort=low_risk_reasoning_effort if batch.tier == "low_risk" else None,
-                    should_stop=stopped, on_cost=charge,
+                    should_stop=stopped, on_cost=charge, propagate_recheck_errors=attempt == 0,
                 )
             except ModelTransientError:
                 if attempt:

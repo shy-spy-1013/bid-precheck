@@ -119,6 +119,7 @@ services:
       <<: *app-env
       APP_WORKER_PASSWORD: ${APP_WORKER_PASSWORD:?}
       PDF_CACHE_DIR: /var/cache/bid-precheck
+      WORKER_PARSE_ONLY:
       # 仅透传白名单中的模型配置，未设置时由 Settings 提供默认值。
       LLM_BASE_URL:
       LLM_API_KEY:

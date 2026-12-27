@@ -102,7 +102,7 @@ def test_阶段一提示词指纹():
         "8eaad06e9edb3a0236a1fa4b40b9a76e06a8a32bfe6901e2a3788cd2b4922a03",
         "95204f6d8bfd5d4beb2df47bdace6b97c67d94842e87afe89b8c5dd224dfd118",
         "053bd59f3c3e9a5b6af7350dd48e8d58e10a9a27d93ff63ef18d4dffb9a8b289",
-        "b1fbc7bd843df472399d543101f6ea7e5ca0263528a9adc2412e2a98d03371cf",
+        "71484e2af45239f26d775dad6778a9a04121f1fd530ef637604101618e1f1ce6",
     ]
 
 
@@ -1356,7 +1356,8 @@ def test_离线接口注册与入参拒绝():
     app = create_app(Settings(_env_file=None, app_web_password="test", s3_access_key="test", s3_secret_key="test",
                               dev_identity_switch=False))
     paths = app.openapi()["paths"]
-    assert len(router.routes) == 13
+    assert len(router.routes) == 14
+    assert any(r.path.endswith("/quote-requirement") and r.methods == {"PATCH"} for r in router.routes)
     for route in router.routes:
         assert next(iter(route.methods)).lower() in paths[route.path]
     # 不进入 lifespan，不打开数据库连接。参数错误须在执行业务查询之前拦截。

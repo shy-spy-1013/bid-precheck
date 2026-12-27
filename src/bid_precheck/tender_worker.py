@@ -57,6 +57,7 @@ class TenderExecution:
             if not job:
                 return
             self.job = job
+            self.project_id = job["project_id"]
             self.owner = (self.tenant_id, self.job_id, self.worker.worker_id, job["attempt_count"])
             if job["cancel_requested_at"]:
                 self._cancel(conn)
@@ -303,9 +304,10 @@ class TenderExecution:
                 return
             rules = result.quote_correction_override
             set_id = conn.execute(
-                """INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json)
-                   VALUES (%s,%s,%s,COALESCE(%s::jsonb,app.default_quote_correction_rules())) RETURNING id""",
-                (tenant, project, self.job["batch_id"], Jsonb(rules) if rules else None),
+                """INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json,tender_switches_json)
+                   VALUES (%s,%s,%s,COALESCE(%s::jsonb,app.default_quote_correction_rules()),%s) RETURNING id""",
+                (tenant, project, self.job["batch_id"], Jsonb(rules) if rules else None,
+                 Jsonb(result.outline_json.get("tender_switches", {}))),
             ).fetchone()["id"]
             with conn.cursor() as cur:
                 cur.executemany(
@@ -343,7 +345,11 @@ class TenderExecution:
     def _base(self):
         with self._active_tx() as conn:
             base = conn.execute(
-                """SELECT s.id,p.bid_deadline AS current_bid_deadline FROM app.checkpoint_sets s
+                """SELECT s.id,p.bid_deadline AS current_bid_deadline,
+                          COALESCE(NULLIF(s.tender_switches_json,'{}'),
+                                   CASE WHEN jsonb_typeof(p.outline_json->'tender_switches')='object'
+                                        THEN p.outline_json->'tender_switches' END,'{}')
+                            AS base_tender_switches FROM app.checkpoint_sets s
                    JOIN app.projects p ON p.tenant_id=s.tenant_id AND p.id=s.project_id
                    WHERE s.tenant_id=%s AND s.project_id=%s AND s.status<>'superseded'""",
                 (self.tenant_id, self.job["project_id"]),

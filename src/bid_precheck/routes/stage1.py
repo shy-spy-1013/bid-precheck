@@ -24,7 +24,7 @@ JOB = """id, project_id, batch_id, job_kind, status, pages_total, pages_done, se
          segments_done, attempt_count, max_attempts, available_at, cost_cny, candidate_bid_deadline,
          result_checkpoint_set_id, result_proposal_id, error_message, created_at, started_at, finished_at, cancel_requested_at"""
 SET = """id, project_id, version_no, source_batch_id, status, quote_correction_rules_json,
-         locked_by, locked_at, lock_version, created_at"""
+         tender_switches_json, quote_requirement, locked_by, locked_at, lock_version, created_at"""
 CP = """id, project_id, checkpoint_set_id, lineage_id, code, category, severity, summary,
         content_hash, source_refs_json, structured_spec_json, status, version"""
 
@@ -43,6 +43,10 @@ class ConfirmDeadline(Input):
 
 class LockInput(Input):
     expected_lock_version: Version
+
+
+class QuoteRequirementInput(LockInput):
+    quote_requirement: Literal["required", "not_applicable", "unknown"]
 
 
 class Source(Input):
@@ -225,6 +229,21 @@ def _load_set(conn, user, sid, *, mode="draft"):
     if mode == "draft" and row["status"] != "draft":
         raise HTTPException(409, "只有草稿能修改或锁定，请刷新要点表")
     return project, row
+
+
+@router.patch("/checkpoint-sets/{checkpoint_set_id}/quote-requirement")
+def change_quote_requirement(checkpoint_set_id: UUID, body: QuoteRequirementInput, request: Request, user: Member) -> dict:
+    with request.app.state.db.tenant_tx(user.tenant_id) as conn:
+        project, before = _load_set(conn, user, checkpoint_set_id)
+        if before["lock_version"] != body.expected_lock_version:
+            raise HTTPException(409, "要点表已被修改，请刷新核对")
+        row = conn.execute(
+            f"""UPDATE app.checkpoint_sets SET quote_requirement=%s, lock_version=lock_version+1
+                WHERE tenant_id=%s AND id=%s RETURNING {SET}""",
+            (body.quote_requirement, user.tenant_id, checkpoint_set_id),
+        ).fetchone()
+        _record(conn, user, project, "checkpoint_set", checkpoint_set_id, before, row)
+        return row
 
 
 @router.get("/checkpoint-sets/{checkpoint_set_id}")
@@ -440,6 +459,12 @@ def lock_set(checkpoint_set_id: UUID, body: LockInput, request: Request, user: M
         return row
 
 
+def _legacy_switches(project):
+    outline = project.get("outline_json")
+    value = outline.get("tender_switches") if isinstance(outline, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
 @router.post("/checkpoint-sets/{checkpoint_set_id}/copy-draft", status_code=201)
 def copy_draft(checkpoint_set_id: UUID, request: Request, user: Member) -> dict:
     tenant = user.tenant_id
@@ -452,9 +477,10 @@ def copy_draft(checkpoint_set_id: UUID, request: Request, user: Member) -> dict:
             (tenant, checkpoint_set_id),
         )
         row = conn.execute(
-            f"""INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json)
-                SELECT tenant_id,project_id,source_batch_id,quote_correction_rules_json FROM app.checkpoint_sets
-                WHERE tenant_id=%s AND id=%s RETURNING {SET}""", (tenant, checkpoint_set_id),
+            f"""INSERT INTO app.checkpoint_sets (tenant_id,project_id,source_batch_id,quote_correction_rules_json,tender_switches_json,quote_requirement)
+                SELECT tenant_id,project_id,source_batch_id,quote_correction_rules_json,%s,quote_requirement
+                FROM app.checkpoint_sets WHERE tenant_id=%s AND id=%s RETURNING {SET}""",
+            (Jsonb(old["tender_switches_json"] or _legacy_switches(project)), tenant, checkpoint_set_id),
         ).fetchone()
         for table, fields in [
             ("checkpoints", "project_id,lineage_id,code,category,severity,summary,content_hash,is_drill,source_refs_json,structured_spec_json,status"),

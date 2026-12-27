@@ -7,9 +7,16 @@ from pydantic import AwareDatetime, BaseModel, Field
 
 from ..authz import require_project_role
 from ..identity import Identity, current_identity
+from .review_runs import attach_execution_receipts
 
 router = APIRouter(prefix="/api")
 
+PURGE_COLUMNS = """COALESCE(pj.status, CASE WHEN p.purged_at IS NULL THEN 'none' ELSE 'pending' END) AS purge_status,
+                   COALESCE(pj.receipt_json,'{}'::jsonb) AS purge_receipt"""
+PURGE_JOIN = """LEFT JOIN LATERAL (
+    SELECT status,receipt_json FROM app.purge_jobs
+     WHERE tenant_id=p.tenant_id AND project_id=p.id ORDER BY created_at DESC,id DESC LIMIT 1
+) pj ON true"""
 PROJECT_COLUMNS = "p.id, p.name, p.is_drill, p.bid_deadline, p.purged_at, p.created_at"
 
 
@@ -24,7 +31,7 @@ def list_projects(request: Request, identity: Identity = Depends(current_identit
     with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
         rows = conn.execute(
             f"""
-            SELECT {PROJECT_COLUMNS}, pm.role AS my_role,
+            SELECT {PROJECT_COLUMNS}, {PURGE_COLUMNS}, pm.role AS my_role,
                    tb.id AS tb_id, tb.status AS tb_status, tb.doc_count AS tb_doc_count, tb.total_pages AS tb_total_pages,
                    cs_lat.id AS cs_id, cs_lat.version_no AS cs_version_no, cs_lat.status AS cs_status,
                    cs_lat.checkpoint_count AS cs_checkpoint_count,
@@ -33,7 +40,7 @@ def list_projects(request: Request, identity: Identity = Depends(current_identit
                    rr_lat.submitted_at AS rr_submitted_at, rr_lat.finished_at AS rr_finished_at,
                    rr_lat.cancel_requested_at AS rr_cancel_requested_at,
                    rr_lat.f_red, rr_lat.f_yellow, rr_lat.f_need_human, rr_lat.f_check_failed
-              FROM app.projects p
+              FROM app.projects p {PURGE_JOIN}
               JOIN app.project_members pm ON pm.tenant_id = p.tenant_id AND pm.project_id = p.id
               LEFT JOIN LATERAL (
                 SELECT b.id, b.status,
@@ -77,6 +84,8 @@ def list_projects(request: Request, identity: Identity = Depends(current_identit
             """,
             (identity.tenant_id, identity.user_id),
         ).fetchall()
+        latest = {r["rr_id"]: {"id": r["rr_id"]} for r in rows if r["rr_id"]}
+        attach_execution_receipts(conn, identity.tenant_id, list(latest.values()))
     result = []
     for r in rows:
         result.append({
@@ -85,6 +94,7 @@ def list_projects(request: Request, identity: Identity = Depends(current_identit
             "is_drill": r["is_drill"],
             "bid_deadline": r["bid_deadline"],
             "purged_at": r["purged_at"],
+            "purge_status": r["purge_status"], "purge_receipt": r["purge_receipt"],
             "created_at": r["created_at"],
             "my_role": r["my_role"],
             "tender_batch": (
@@ -109,7 +119,7 @@ def list_projects(request: Request, identity: Identity = Depends(current_identit
             ),
             "latest_review_run": (
                 {
-                    "id": r["rr_id"],
+                    **latest[r["rr_id"]],
                     "status": r["rr_status"],
                     "entry_mode": r["rr_entry_mode"],
                     "checkpoint_set_was_locked_at_submit": r["rr_locked_at_submit"],
@@ -135,7 +145,7 @@ def get_project(project_id: UUID, request: Request, identity: Identity = Depends
     with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
         role = require_project_role(conn, identity, project_id)
         row = conn.execute(
-            f"SELECT {PROJECT_COLUMNS} FROM app.projects p WHERE p.tenant_id = %s AND p.id = %s",
+            f"SELECT {PROJECT_COLUMNS}, {PURGE_COLUMNS} FROM app.projects p {PURGE_JOIN} WHERE p.tenant_id = %s AND p.id = %s",
             (identity.tenant_id, project_id),
         ).fetchone()
     return {**row, "my_role": role}

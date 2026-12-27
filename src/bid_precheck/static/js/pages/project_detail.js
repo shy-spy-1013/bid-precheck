@@ -16,7 +16,7 @@ import {
 } from "../api.js";
 import {
   DRILL_NOTICE,
-  fileIcon,
+  fileIcon, purgeReceipt,
   scrollToSection,
   PREVIEW_NOTICE,
   auditActionLabel,
@@ -65,7 +65,7 @@ function renderBatchFiles(batches, purged) {
       <div class="file-item">
         <div>${fileIcon} ${esc(d.file_name)} <span class="muted">· ${d.page_count} 页 · ${esc(formatBeijingTime(d.uploaded_at))}</span></div>
         <button type="button" class="link" data-preview-doc="${esc(d.id)}" ${purged ? "disabled" : ""}>
-          ${purged ? "已清理" : "预览 / 下载"}
+          ${purged ? "已隐藏" : "预览 / 下载"}
         </button>
       </div>
     `).join("");
@@ -182,7 +182,7 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
 
   let startRunHtml = "";
   if (purged) {
-    startRunHtml = `<div class="banner info" style="margin:0">项目已做结标清理：原文件已删除，不再支持新上传或发起交标前检查。</div>`;
+    startRunHtml = purgeReceipt(project);
   } else if (activeRun) {
     startRunHtml = `
       <div class="banner info" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -261,7 +261,7 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
           <span>我的角色：${esc(roleLabel(project.my_role))}</span>
           <span id="projectDeadline">截标时间：${project.bid_deadline ? esc(formatBeijingTime(project.bid_deadline)) : "未填写"}</span>
           ${dl ? `<span class="countdown ${dl.urgent ? "urgent" : ""}">${esc(dl.text)}</span>` : ""}
-          ${purged ? `<span class="pill gray">已结标清理（只读）</span>` : ""}
+          ${purged ? `<span class="pill gray">项目只读</span>` : ""}
         </div>
       </div>
       <div class="detail-shortcuts">
@@ -468,7 +468,7 @@ function extractionHtml(project, set, job) {
           ? '<button id="skipToReview">不逐条核对，直接发起交标前检查</button>' : ""}
       </div>${deadlinePrompt(project, job)}`;
   }
-  if (project.purged_at) return "已清理，无法发起拆解。";
+  if (project.purged_at) return "已标记清理，无法发起拆解。";
   if (inProgress(job)) {
     const meter = (label, done, total) => `<label>${label} · ${Number(done || 0)} / ${Number(total || 0)}
         <progress class="progress-bar" max="${Number(total) || 1}" value="${Number(done || 0)}"></progress></label>`;

@@ -10,6 +10,7 @@ import { renderProjectDetailPage } from "../src/bid_precheck/static/js/pages/pro
 import { renderCheckpointsPage } from "../src/bid_precheck/static/js/pages/checkpoints.js";
 import { renderOutlinePage } from "../src/bid_precheck/static/js/pages/outline.js";
 import { renderRunResultsPage } from "../src/bid_precheck/static/js/pages/run_results.js";
+import { renderProjectsPage } from "../src/bid_precheck/static/js/pages/projects.js";
 import { renderProjectSettingsPage } from "../src/bid_precheck/static/js/pages/project_settings.js";
 
 const notice = "演练结果，不构成正式预审，系统不承担漏报责任";
@@ -323,7 +324,7 @@ test("拆解完成后确认北京时间，冻结版不再生成开发示例或�
 
 async function checkpointFixture({ fix = false, mixed = false, conflict = false } = {}) {
   const root = scope(["#versionBar", "#checkpointMessage", "#refreshSet", "#addAction", "#filters",
-    "#checkpointList", "#confirmAllPending", "#lockSet", "#copySet", ".source-panel"]);
+    "#checkpointList", "#confirmAllPending", "#lockSet", "#copySet", "#quoteRequirement", ".source-panel"]);
   const find = root.querySelector;
   root.querySelectorAll = selectors => selectors.split(",").map(key => find(key.trim())).filter(Boolean);
   const preview = scope(["#sourceDoc", "#sourcePage", "#pageCount", "#prevPage", "#nextPage", "#openPdf", ".source-text"]);
@@ -368,6 +369,10 @@ async function checkpointFixture({ fix = false, mixed = false, conflict = false 
       item.version++;
       set.lock_version++;
       return response({ ...item, checkpoint_set_id: set.id });
+    }
+    if (url.endsWith("/quote-requirement")) {
+      set.quote_requirement = body.quote_requirement;
+      set.lock_version++;
     }
     if (url.endsWith("/lock")) set.status = "locked";
     if (url.endsWith("/copy-draft")) Object.assign(set, { id: "new", status: "draft", version_no: 3 });
@@ -1071,7 +1076,7 @@ async function settingsFixture(project = {}, handle = () => null) {
 }
 
 test("普通成员和已清理项目只读，不请求企业人员，无管理或清理控件", async () => {
-  for (const project of [{ my_role: "commercial" }, { purged_at: "2026-12-20T08:00:00Z" }]) {
+  for (const project of [{ my_role: "commercial" }, { purged_at: "2026-12-20T08:00:00Z", purge_status: "completed" }]) {
     const { root, calls } = await settingsFixture(project);
     assert.equal(calls.length, 2);
     assert.match(root.innerHTML, /研发部 · a@example.org[\s\S]*项目负责人/);
@@ -1107,7 +1112,7 @@ test("添加时过滤已加入人员，降级和移出最后负责人均保留�
 
 test("清理完整名称严格匹配、二次确认、防重复，显示删除数和物理清理提醒并立即只读", async () => {
   const { root, find, calls } = await settingsFixture({}, url => url.endsWith("/purge") ?
-    response({ purged_at: "2026-12-20T05:00:00Z", storage_deleted_count: 13, physical_cleanup_pending: true }) : null);
+    response({ purged_at: "2026-12-20T05:00:00Z", purge_status: "failed", purge_receipt: { storage: { deleted: 13, remaining: 2 } }, physical_cleanup_pending: true }) : null);
   const field = find("#confirmName"), button = find("#purgeButton"), submit = find("#purgeForm").events.submit;
   assert.match(root.innerHTML, /数据库自动备份保留期与外部大模型服务商留存规则/);
   assert.match(root.innerHTML, /id="purgeButton" type="submit" disabled/);
@@ -1585,4 +1590,81 @@ test("窄屏原文可回到触发按钮，减少动态效果时立即定位", ()
     if (last) window.matchMedia = last;
     else delete window.matchMedia;
   }
+});
+
+test("清理状态跨刷新取自服务端，旧标记、待处理、运行和失败均不得声称完成", async () => {
+  for (const [status, label] of [[undefined, "待处理"], ["pending", "待处理"], ["running", "进行中"],
+    ["failed", "失败"], ["completed", "已完成结标清理"]]) {
+    const data = resultsData();
+    Object.assign(data.project, { purged_at: "2026-12-20T05:00:00Z", purge_status: status,
+      purge_receipt: { storage: { deleted: 5, remaining: status === "completed" ? 0 : 1 },
+        document_pages: { deleted: 3, remaining: 0 }, verified_zero_residuals: status === "completed" } });
+    for (let refresh = 0; refresh < 2; refresh++) {
+      const settings = await settingsFixture(data.project);
+      const results = setupResults(data);
+      await results.load();
+      globalThis.fetch = async () => response([data.project]);
+      const list = scope([]);
+      await renderProjectsPage(list);
+      for (const page of [settings.root, results.root, list]) {
+        assert.ok(page.innerHTML.includes(status === "completed" ? label : "已标记清理 · 后台物理清理" + label));
+        assert.match(page.innerHTML, /项目只读[\s\S]*已删除 5 个存储对象[\s\S]*页面文字已清理 3，剩余 0/);
+        if (status !== "completed") assert.doesNotMatch(page.innerHTML, /已完成结标清理|原文件已清理/);
+      }
+    }
+  }
+});
+
+test("部分未执行与全部未执行的结果绝不渲染绿色完成", async () => {
+  for (const zero of [false, true]) {
+    const data = resultsData();
+    data.execution_receipt = { checkpoints_total: 5, checkpoints_checked: zero ? 0 : 2, checkpoints_failed: 1,
+      checkpoints_not_applicable: 1, checkpoints_manual_checklist: 1, quotes_status: "failed", quotes_items_count: 0,
+      quotes_requirement: "required", zero_executed: zero, incomplete_check: !zero };
+    const { root, load } = setupResults(data);
+    await load();
+    assert.match(root.innerHTML, /执行回执[\s\S]*人工自检 1[\s\S]*报价明细 0 条/);
+    assert.match(root.innerHTML, /部分或全部核查未完成，请人工核对/);
+    assert.doesNotMatch(root.innerHTML, /green">检查已完成|green">未发现问题/);
+  }
+});
+
+test("报价适用性变更带版本号且锁定后只读", async () => {
+  const { click, find, writes } = await checkpointFixture();
+  const bar = find("#versionBar");
+  assert.match(bar.innerHTML, /报价要求[\s\S]*需要报价/);
+  await find("#quoteRequirement").events.change({ target: { value: "not_applicable" } });
+  assert.match(bar.innerHTML, /value="not_applicable" selected/);
+  await click("confirm");
+  await find("#lockSet").events.click();
+  assert.deepEqual(writes[0], ["PATCH", "/api/checkpoint-sets/s/quote-requirement",
+    { expected_lock_version: 9, quote_requirement: "not_applicable" }]);
+  assert.equal(writes[2][2].expected_lock_version, 11);
+  assert.match(bar.innerHTML, /报价要求 无需报价/);
+  assert.doesNotMatch(bar.innerHTML, /id="quoteRequirement"/);
+});
+
+test("项目约定变更显示新旧值，读取有误时必须手填后才能采纳", async () => {
+  const root = changeRoot(), host = root.querySelector("#comparison");
+  const row = decisionRow("switch", { allow_consortium: "" });
+  host.querySelectorAll = () => [row];
+  const read = changeApi(() => [], [{ ...pendingChange, diff_items_json: [
+    { item_id: "switch", kind: "project_info", field: "tender_switches", source_refs: [],
+      old_value: { allow_consortium: "no" }, new_value: { allow_consortium: "yes" } },
+  ] }]);
+  let sent;
+  globalThis.fetch = async (url, opts) => {
+    if (url.endsWith("/apply")) { sent = JSON.parse(opts.body); return response({ status: "applied" }); }
+    return read(url);
+  };
+  await renderAddendumPage(root, "a", {}, beginPage());
+  assert.match(host.innerHTML, /接受联合体投标：否[\s\S]*接受联合体投标：是/);
+  const apply = host.querySelector("#applyChange");
+  row.choose("parse_error");
+  assert.ok(apply.disabled);
+  row.fill("allow_consortium", "unknown");
+  assert.equal(apply.disabled, false);
+  await apply.events.click();
+  assert.deepEqual(sent.decisions, [{ item_id: "switch", decision: "parse_error",
+    corrected_tender_switches: { allow_consortium: "unknown" } }]);
 });

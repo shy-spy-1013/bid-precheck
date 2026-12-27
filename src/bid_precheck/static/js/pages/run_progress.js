@@ -21,6 +21,7 @@ import {
 
 function quotesStatusLabel(status) {
   return {
+    not_applicable: "不适用",
     not_queued: "等待页面读取完成后开始",
     pending: "排队等待核对",
     leased: "正在核对",
@@ -98,7 +99,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
         <span class="sub">正常读取 ${pages.ok} 页
           ${pages.fast_fail ? ` · <span style="color:var(--red)">无法读取 ${pages.fast_fail} 页</span>` : ""}</span>`;
       const checkNote = `<span>要点检查：<b>${cps.done}</b> / ${cps.total} 条</span>
-        <span class="sub">报价检查：${esc(quotesStatusLabel(run.quotes?.status || "not_queued"))}</span>`;
+        <span class="sub">报价检查：${esc(quotesStatusLabel(run.execution_receipt?.quotes_status || run.quotes?.status || "not_queued"))}</span>`;
       const failed = renderFailedPagesBox(pages.failed_pages);
 
       // 同一阶段的轮询只替换读数。保留按钮焦点和进度条节点，不重播边框与入场动画。
@@ -235,7 +236,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
           </div>
           <div class="row" style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);gap:12px;flex-wrap:wrap">
             <span>问题汇总</span>
-            ${findingsSummaryPills(run.findings_summary)}
+            ${findingsSummaryPills(run.findings_summary, run)}
           </div>
           ${run.page_history_unavailable ? "" : `
             <div class="hint" style="margin-top:10px">
@@ -246,7 +247,7 @@ export async function renderRunProgressPage(root, projectId, runId, signal) {
 
         <div class="panel run-complete">
           <div class="panel-head"><h2>逐页读取明细</h2></div>
-          ${run.page_history_unavailable ? "当时的逐页记录不可用" : project.purged_at ? "原文件已清理" : docsInspectionHtml || "暂无文件记录"}
+          ${run.page_history_unavailable ? "当时的逐页记录不可用" : project.purged_at ? "原文件已隐藏" : docsInspectionHtml || "暂无文件记录"}
           <div style="display:flex;justify-content:flex-end;margin-top:16px">
             <button type="button" id="btnBackDetail">返回项目工作台</button>
           </div>

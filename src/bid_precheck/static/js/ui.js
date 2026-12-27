@@ -141,7 +141,50 @@ export function checkpointSetBadge(cs) {
   return `<span class="pill amber">${ver} · 草稿（待确认）</span>`;
 }
 
+export function incomplete(run) {
+  const r = run?.execution_receipt;
+  return Boolean(r?.zero_executed || r?.incomplete_check || run?.findings_summary?.check_failed);
+}
+
+const warning = "部分或全部核查未完成，请人工核对";
+
+export function executionReceipt(r, purged = false) {
+  if (!r) return "";
+  const unseen = r.checkpoints_total - r.checkpoints_checked - r.checkpoints_manual_checklist - r.checkpoints_not_applicable;
+  const quotes = { succeeded: "已查", failed: "未完成", not_applicable: "不适用", cancelled: "已取消" };
+  return `<div class="banner ${r.zero_executed || r.incomplete_check ? "warn-box" : "subdued"}">
+    <b>执行回执</b> · 要点已查 ${esc(r.checkpoints_checked)} / ${esc(r.checkpoints_total)}
+    · 未查 ${esc(unseen)}（含失败 ${esc(r.checkpoints_failed)}）
+    · 不适用 ${esc(r.checkpoints_not_applicable)} · 人工自检 ${esc(r.checkpoints_manual_checklist)}
+    · 报价${quotes[r.quotes_status] || "待核对"} · 报价明细${purged ? "已隐藏" : " " + esc(r.quotes_items_count) + " 条"}
+  </div>`;
+}
+
+export function purgeLabel(p) {
+  if (p.purge_status === "completed") return "已完成结标清理（项目只读）";
+  const stage = { running: "进行中", failed: "失败" }[p.purge_status] || "待处理";
+  return `已标记清理 · 后台物理清理${stage}（项目只读）`;
+}
+
+export function purgeReceipt(p) {
+  if (!p.purged_at) return "";
+  const r = p.purge_receipt || {};
+  const names = { document_pages: "页面文字", document_chunks: "检索索引", quote_items: "报价明细",
+    review_findings: "核查敏感内容", audit_log_payloads: "操作记录详情", pdf_cache: "本机 PDF 缓存" };
+  const layers = Object.entries(names).filter(([key]) => r[key]).map(([key, label]) =>
+    `${label}已清理 ${esc(r[key].deleted)}，剩余 ${esc(r[key].remaining ?? "待复查")}`);
+  if (r.legacy_quote_rows != null) layers.push("历史引文剩余 " + esc(r.legacy_quote_rows));
+  if (r.pdf_cache?.ttl_seconds) layers.push("其他进程空闲缓存按各自期限回收，本机期限 " + esc(r.pdf_cache.ttl_seconds) + " 秒");
+  const deleted = r.storage?.deleted ?? p.storage_deleted_count;
+  return `<div class="banner subdued">${purgeLabel(p)} · ${esc(formatBeijingTime(p.purged_at))}
+    ${deleted == null ? "" : "<p>已删除 " + esc(deleted) + " 个存储对象，剩余 " + esc(r.storage?.remaining ?? "待复查") + "</p>"}
+    ${layers.join(" · ")}
+    ${p.purge_status === "failed" ? '<p role="alert">后台仍需完成剩余物理清理，请通知管理员核查</p>' : ""}
+  </div>`;
+}
+
 export function runStatusBadge(run) {
+  if (run?.status === "completed" && incomplete(run)) return '<span class="pill failed">' + warning + '</span>';
   if (!run) return `<span class="pill gray">尚未检查</span>`;
   if (run.cancel_requested_at && (run.status === "queued" || run.status === "running")) {
     return `<span class="pill amber">正在取消...</span>`;
@@ -164,7 +207,8 @@ export const findingLevels = {
   check_failed: ["系统未完成检查", "failed"],
 };
 
-export function findingsSummaryPills(summary) {
+export function findingsSummaryPills(summary, run) {
+  if (incomplete(run) && !summary?.check_failed) return runStatusBadge(run);
   if (!summary) return '<span class="pill gray">暂无汇总</span>';
   const levels = Object.entries(findingLevels);
   if (levels.every(([key]) => summary[key] === 0)) return '<span class="pill green">未发现问题</span>';

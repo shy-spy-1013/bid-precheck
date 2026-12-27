@@ -53,6 +53,24 @@ def _clean_db(conn: Connection, tenant: UUID, project: UUID) -> dict:
                 review_findings=findings, audit_log_payloads=payloads)
 
 
+def _remaining(conn: Connection, tenant: UUID, project: UUID) -> dict:
+    # 重新查询，不能把 DELETE/UPDATE 的影响行数当成已清零。
+    return conn.execute(
+        """WITH runs AS (SELECT id FROM app.review_runs WHERE tenant_id=%(t)s AND project_id=%(p)s)
+           SELECT
+             (SELECT count(*) FROM app.document_pages a JOIN app.documents d
+                 ON a.tenant_id=d.tenant_id AND a.document_id=d.id
+               WHERE d.tenant_id=%(t)s AND d.project_id=%(p)s
+                 AND (a.extracted_text IS NOT NULL OR a.bbox_index_json IS NOT NULL)) AS document_pages,
+             (SELECT count(*) FROM app.document_chunks WHERE tenant_id=%(t)s AND project_id=%(p)s) AS document_chunks,
+             (SELECT count(*) FROM app.quote_items WHERE tenant_id=%(t)s AND run_id IN (SELECT id FROM runs)) AS quote_items,
+             (SELECT count(*) FROM app.review_findings WHERE tenant_id=%(t)s AND run_id IN (SELECT id FROM runs)
+                 AND (checkpoint_snapshot_text IS NOT NULL OR diff_reason IS NOT NULL)) AS review_findings,
+             (SELECT count(*) FROM app.audit_log_payloads WHERE tenant_id=%(t)s AND project_id=%(p)s) AS audit_log_payloads""",
+        {"t": tenant, "p": project},
+    ).fetchone()
+
+
 def _legacy_count(conn: Connection, tenant: UUID, project: UUID) -> int:
     return conn.execute(
         """SELECT count(*) AS n FROM app.review_findings f JOIN app.review_runs r
@@ -72,7 +90,7 @@ class StorageCleanupError(RuntimeError):
 
 
 def purge_project_physical(settings: Settings, storage: ObjectStorage, tenant_id: UUID, project_id: UUID,
-                           *, worker_db: Database | None = None) -> dict:
+                           *, worker_db: Database | None = None, cache=None) -> dict:
     can_clean = worker_db is not None or bool((settings.app_worker_password or "").strip())
     # Web 单独部署时也要先核实标记，不能凭传入的项目编号删除文件。
     if worker_db is not None:
@@ -86,11 +104,22 @@ def purge_project_physical(settings: Settings, storage: ObjectStorage, tenant_id
                 (tenant_id, project_id),
             ).fetchone():
                 raise ValueError("项目不存在或尚未标记结标清理")
-            legacy = _legacy_count(conn, tenant_id, project_id)
             cleanup = _clean_db(conn, tenant_id, project_id) if can_clean else None
+            legacy = _legacy_count(conn, tenant_id, project_id)
+            remaining = _remaining(conn, tenant_id, project_id) if can_clean else None
 
     stats = dict(storage_deleted_count=0, db_cleanup=cleanup, legacy_quote_rows=legacy,
-                 physical_cleanup_pending=True)
+                 physical_cleanup_pending=True, verified_zero_residuals=False,
+                 storage={"deleted": 0, "remaining": None})
+    if cleanup is not None:
+        for name, count in cleanup.items():
+            stats[name] = dict(deleted=count, remaining=remaining[name])
+    local = cache.evict_project(tenant_id, project_id) if cache is not None else dict(
+        status="no_local_cache", deleted=0, remaining=0,
+        ttl_seconds=getattr(settings, "pdf_cache_ttl_seconds", None),
+    )
+    local["note"] = "仅核实当前进程，其他进程的空闲缓存按各自的空闲期限回收"
+    stats["pdf_cache"] = local
     prefix = f"tenants/{tenant_id}/projects/{project_id}/"
     try:
         # 先收齐分页，避免边删边翻页导致游标跳过对象。
@@ -101,9 +130,15 @@ def purge_project_physical(settings: Settings, storage: ObjectStorage, tenant_id
                 raise ValueError("对象路径超出项目范围")
             storage.delete(key)
             stats["storage_deleted_count"] += 1
+            stats["storage"]["deleted"] += 1
+        check = storage.client.get_paginator("list_objects_v2").paginate(Bucket=storage.bucket, Prefix=prefix)
+        stats["storage"]["remaining"] = sum(len(page.get("Contents", [])) for page in check)
     except Exception as exc:
         raise StorageCleanupError(stats) from exc
-    stats["physical_cleanup_pending"] = not can_clean or legacy > 0
+    verified = (can_clean and legacy == 0 and not any(remaining.values())
+                and stats["storage"]["remaining"] == 0 and local["remaining"] == 0)
+    stats["verified_zero_residuals"] = verified
+    stats["physical_cleanup_pending"] = not verified
     return stats
 
 

@@ -219,7 +219,7 @@ def _write_pdf(tmp_path: Path, name: str, build_fn) -> Path:
 def _seed_locked_checkpoint_set(superuser, tenant_id: str, project_id: str, tender_batch_id: str, user_id: str) -> str:
     cp_set_id = str(uuid.uuid4())
     superuser.execute(
-        "INSERT INTO app.checkpoint_sets (id, tenant_id, project_id, source_batch_id) VALUES (%s, %s, %s, %s)",
+        "INSERT INTO app.checkpoint_sets (id, tenant_id, project_id, source_batch_id, quote_requirement) VALUES (%s, %s, %s, %s, 'not_applicable')",
         (cp_set_id, tenant_id, project_id, tender_batch_id),
     )
     superuser.execute(
@@ -1094,6 +1094,7 @@ def test_worker_module_cli_entrypoint_no_double_import(client: TestClient, dev_s
         env={
             **os.environ,
             "WORKER_POLL_INTERVAL_SECONDS": "0.1",
+            "WORKER_PARSE_ONLY": "true",
             # 显式覆盖宿主环境和 .env，确保 F4 只走原生解析。
             "VLM_ENABLED": "false",
             "LLM_API_KEY": "",
@@ -1123,6 +1124,7 @@ def test_worker_module_cli_entrypoint_no_double_import(client: TestClient, dev_s
             proc.wait()
 
     final = client.get(f"/api/review-runs/{run_id}").json()
+    assert final["execution_receipt"]["zero_executed"] and final["execution_receipt"]["incomplete_check"]
     assert final["pages"]["ok"] == 2
     assert final["pages"]["fast_fail"] == 1
     assert "大幅图片" in final["pages"]["failed_pages"][0]["error_message"]
@@ -1314,3 +1316,34 @@ def test_refuse_unsafe_cache_root_without_chmod_or_cleanup(tmp_path, kind):
     with pytest.raises(PermissionError):
         PdfDiskCache(ObjectStorage(Settings()), root_dir=tmp_path)
     assert marker.read_bytes() == b"keep" and root.stat().st_mode == mode
+
+
+def test_按项目回收在用缓存与空闲清扫(tmp_path):
+    class Storage:
+        def download_file(self, name, path):
+            path.write_bytes(b"pdf")
+
+    now = [0]
+    cache = PdfDiskCache(Storage(), cache_dir=tmp_path / "cache", ttl_seconds=5, clock=lambda: now[0])
+    tenant, project = uuid.uuid4(), uuid.uuid4()
+
+    def acquire(t):
+        return cache.acquire(t, uuid.uuid4(), "b"*64, "file", project_id=project)
+
+    try:
+        with acquire(tenant) as idle, acquire(uuid.uuid4()) as other:
+            pass
+        with acquire(tenant) as busy:
+            result = cache.evict_project(tenant, project)
+            assert result["remaining"] == result["deleted"] == 1
+            assert not idle.exists() and busy.exists() and other.exists()
+        assert not busy.exists() and other.exists()
+        assert cache.sweep_expired() == 0
+        now[0] = 5
+        stop = threading.Event()
+        worker = ReviewWorker(None, cache=cache)
+        worker.run_once = lambda: stop.set() or False
+        worker.run_forever(stop)
+        assert not other.exists() and cache.sweep_expired() == 0
+    finally:
+        cache.close()

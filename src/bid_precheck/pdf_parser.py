@@ -457,6 +457,7 @@ def make_native_parse_handler(
                 page["document_id"],
                 page["sha256"],
                 page["storage_path"],
+                project_id=getattr(ctx, "project_id", None),
             ) as local_pdf:
                 if ctx.should_stop():
                     raise PageFastFail("本次页面读取已中止，请重新检查")

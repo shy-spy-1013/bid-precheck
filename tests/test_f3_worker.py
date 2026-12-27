@@ -84,17 +84,19 @@ def _seed_checkpoint_set(
     *,
     locked: bool = True,
     with_ceiling: bool = False,
+    quote_requirement: str = "not_applicable",  # F3 调度夹具默认不含报价
     checkpoints_spec: list[tuple[str, str, str]] | None = None,
 ) -> dict:
     """用超级用户写入要点表与要点（阶段 1 拆解尚未实现，F3 测试直接准备前置数据）。"""
     cp_set_id = str(uuid.uuid4())
     superuser.execute(
-        "INSERT INTO app.checkpoint_sets (id, tenant_id, project_id, source_batch_id) VALUES (%s, %s, %s, %s)",
-        (cp_set_id, tenant_id, project_id, source_batch_id),
+        "INSERT INTO app.checkpoint_sets (id, tenant_id, project_id, source_batch_id, quote_requirement) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (cp_set_id, tenant_id, project_id, source_batch_id, "required" if with_ceiling else quote_requirement),
     )
     is_drill = source_batch_id is None
     spec = checkpoints_spec if checkpoints_spec is not None else [
-        ("CP-001", "red", "投标总价不得超过最高限价 385 万元"),
+        ("CP-001", "red", "投标总价不得超过最高限价 385 万元" if with_ceiling else "须提供有效营业执照"),
         ("CP-002", "yellow", "具备等保三级测评资质"),
     ]
     cp_ids: list[str] = []
@@ -251,7 +253,7 @@ def test_发起检查边界_未封存_不匹配mode_双击防重_结标清理_�
 
     # 跑完后可以再次发起；结标清理后不能再发起
     login(client, "a_tech")
-    _drain(ReviewWorker(worker_db))
+    _drain(ReviewWorker(worker_db, handlers=JobHandlers()))
     assert client.get(f"/api/review-runs/{run['id']}").json()["status"] == "completed"
 
     superuser.execute("UPDATE app.projects SET purged_at = now() WHERE id = %s", (p["id"],))
@@ -287,7 +289,7 @@ def test_先不锁定直接检查_自动冻结草稿要点表_且全链路跑通
     assert d0["quotes"]["status"] == "not_queued"
 
     # 逐步跑完：1 prepare_run + 3 parse_page + 2 check_checkpoint + 1 check_quotes = 7 步
-    steps = _drain(ReviewWorker(worker_db))
+    steps = _drain(ReviewWorker(worker_db, handlers=JobHandlers()))
     assert steps == 7
 
     d1 = client.get(f"/api/review-runs/{run['id']}").json()
@@ -305,7 +307,7 @@ def test_先不锁定直接检查_自动冻结草稿要点表_且全链路跑通
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_draft["id"], "entry_mode": "skip_stage1"},
     )
     assert r2.status_code == 201, r2.text
-    assert _drain(ReviewWorker(worker_db)) == 4
+    assert _drain(ReviewWorker(worker_db, handlers=JobHandlers())) == 4
     assert client.get(f"/api/review-runs/{r2.json()['id']}").json()["status"] == "completed"
 
 
@@ -336,7 +338,7 @@ def test_两家租户同时发起检查_多Worker并发抢活互不串账(client
     stop = threading.Event()
 
     def _run_slot(slot_name: str) -> None:
-        w = ReviewWorker(worker_db, worker_id=slot_name, lease_seconds=30, heartbeat_seconds=10)
+        w = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id=slot_name, lease_seconds=30, heartbeat_seconds=10)
         while not stop.is_set():
             if not w.run_once():
                 break
@@ -499,8 +501,8 @@ def test_Worker崩溃超时重领与最后一条任务耗尽重试原子收尾(c
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_set["id"], "entry_mode": "formal"},
     ).json()
 
-    worker1 = ReviewWorker(worker_db, worker_id="w-crash-1")
-    worker2 = ReviewWorker(worker_db, worker_id="w-recover-2")
+    worker1 = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="w-crash-1")
+    worker2 = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="w-recover-2")
 
     assert worker1.run_once() is True  # prepare_run
     assert worker1.run_once() is True  # parse_page
@@ -560,7 +562,7 @@ def test_prepare_run超时耗尽后检查收尾为failed(client, data, superuser
         """,
         (run["id"],),
     )
-    assert ReviewWorker(worker_db).run_once() is True
+    assert ReviewWorker(worker_db, handlers=JobHandlers()).run_once() is True
     detail = client.get(f"/api/review-runs/{run['id']}").json()
     assert detail["status"] == "failed" and detail["finished_at"] is not None
 
@@ -579,8 +581,8 @@ def test_脑裂防护_租约被别人接走后旧Worker写回被静默丢弃(cli
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_set["id"], "entry_mode": "formal"},
     ).json()
 
-    w1 = ReviewWorker(worker_db, worker_id="w-stale")
-    w2 = ReviewWorker(worker_db, worker_id="w-fresh")
+    w1 = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="w-stale")
+    w2 = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="w-fresh")
     assert w1.run_once() is True  # prepare_run
 
     in_handler = threading.Event()
@@ -659,7 +661,7 @@ def test_排队中取消_及审计幂等_及已完成不可取消(client, data, 
     assert len(audit_rows) == 1
     assert audit_rows[0]["action"] == "cancel" and audit_rows[0]["target_type"] == "review_run"
 
-    _drain(ReviewWorker(worker_db))
+    _drain(ReviewWorker(worker_db, handlers=JobHandlers()))
     detail = client.get(f"/api/review-runs/{run['id']}").json()
     assert detail["status"] == "cancelled"
 
@@ -668,7 +670,7 @@ def test_排队中取消_及审计幂等_及已完成不可取消(client, data, 
         f"/api/projects/{p['id']}/review-runs",
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_set["id"], "entry_mode": "formal"},
     ).json()
-    _drain(ReviewWorker(worker_db))
+    _drain(ReviewWorker(worker_db, handlers=JobHandlers()))
     assert client.post(f"/api/review-runs/{run2['id']}/cancel").status_code == 409
 
 
@@ -684,7 +686,7 @@ def test_进行中协作取消_心跳感知并提前停手(client, data, superus
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_set["id"], "entry_mode": "formal"},
     ).json()
 
-    worker = ReviewWorker(worker_db, lease_seconds=12, heartbeat_seconds=0.3)
+    worker = ReviewWorker(worker_db, handlers=JobHandlers(), lease_seconds=12, heartbeat_seconds=0.3)
     assert worker.run_once() is True  # prepare_run 建成 3 个 parse_page
 
     started = threading.Event()
@@ -731,7 +733,7 @@ def test_演练项目取消检查不写操作记录(client, data, superuser, wor
     run_id = run.json()["id"]
     assert client.post(f"/api/review-runs/{run_id}/cancel").status_code == 200
     assert superuser.execute("SELECT count(*) AS n FROM app.audit_logs WHERE project_id = %s", (p["id"],)).fetchone()["n"] == 0
-    _drain(ReviewWorker(worker_db))
+    _drain(ReviewWorker(worker_db, handlers=JobHandlers()))
     assert client.get(f"/api/review-runs/{run_id}").json()["status"] == "cancelled"
 
 
@@ -1155,7 +1157,7 @@ def test_reap回收反复失败时兜底终止检查且不阻塞队列(client, d
         json={"bid_batch_id": b1["id"], "checkpoint_set_id": cp1["id"], "entry_mode": "formal"},
     ).json()
 
-    worker = ReviewWorker(worker_db, worker_id="reap-worker")
+    worker = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="reap-worker")
     assert worker.run_once() is True  # prepare_run
     assert worker.run_once() is True  # parse_page（建成 check_checkpoint + check_quotes）
     # 直接让 check_quotes 成功但库里写入了 grand_total/failed 且无红灯 check_failed -> 构造毒丸检查
@@ -1588,7 +1590,7 @@ def test_逐分包核实开标一览表总价及来源(client, data, superuser, 
 def test_异常页码不能顶替缺页或卡在运行中(client, data, superuser, worker_db, extra):
     pid, doc, body = _review_fixture(client, data, superuser)
     run = client.post(f"/api/projects/{pid}/review-runs", json=body).json()["id"]
-    w = ReviewWorker(worker_db)
+    w = ReviewWorker(worker_db, handlers=JobHandlers())
     assert w.run_once()  # prepare
     if not extra:
         assert w.run_once()  # 第 1 页处理完后，注入数量相同但页码错误的记录
@@ -1606,7 +1608,7 @@ def test_异常页码不能顶替缺页或卡在运行中(client, data, superuse
 def test_超时与旧的页面错误不暴露内部信息(client, data, superuser, worker_db):
     pid, doc, body = _review_fixture(client, data, superuser)
     run = client.post(f"/api/projects/{pid}/review-runs", json=body).json()["id"]
-    w = ReviewWorker(worker_db)
+    w = ReviewWorker(worker_db, handlers=JobHandlers())
     assert w.run_once()
     superuser.execute(
         "UPDATE app.review_jobs SET status='leased',worker_id='private-host-777',attempt_count=max_attempts,"
@@ -1622,3 +1624,39 @@ def test_超时与旧的页面错误不暴露内部信息(client, data, superuse
             assert "private-host" not in r.text and "租约" not in r.text and "SQL text" not in r.text
             if old is None:
                 assert "读取超时" in r.text
+
+
+def test_单槽漏配不能假绿且所有查询回执一致(client, data, worker_db, superuser):
+    pid, _, body = _review_fixture(client, data, superuser)
+    base = f"/api/projects/{pid}/review-runs"
+    queued = client.post(base, json=body).json()
+    assert queued["execution_receipt"]["zero_executed"]
+    _drain(ReviewWorker(worker_db))
+    url = "/api/review-runs/" + queued["id"]
+    run = client.get(url).json()
+    results = client.get(url + "/results").json()
+    assert run["status"] == "completed" and run["findings_summary"]["check_failed"] == 2
+    receipt = run["execution_receipt"]
+    assert receipt == results["execution_receipt"] == client.get(base).json()[0]["execution_receipt"]
+    assert receipt["zero_executed"] and receipt["incomplete_check"]
+    assert receipt["checkpoints_checked"] == 0 and receipt["checkpoints_failed"] == 1
+    assert receipt["quotes_status"] == "failed"
+    jobs = superuser.execute("SELECT attempt_count,error_message FROM app.review_jobs WHERE run_id=%s AND status='failed'",
+                             (queued["id"],)).fetchall()
+    assert len(jobs) == 2 and all(j["attempt_count"] == 1 and "尚未配置合规核查模型" in j["error_message"] for j in jobs)
+
+
+@pytest.mark.parametrize("requirement", ["required", "unknown"])
+def test_无任何限价时空报价写回仍被拒绝(client, data, superuser, worker_db, requirement):
+    pid, _, body = _review_fixture(client, data, superuser)
+    superuser.execute("UPDATE app.checkpoint_sets SET quote_requirement=%s WHERE id=%s",
+                      (requirement, body["checkpoint_set_id"]))
+    rid = client.post(f"/api/projects/{pid}/review-runs", json=body).json()["id"]
+    _drain(ReviewWorker(worker_db, handlers=JobHandlers(check_quotes=lambda ctx: ([], []))))
+    url = "/api/review-runs/" + rid
+    result = client.get(url + "/results").json()
+    f, = result["findings"]
+    assert (f["finding_type"], f["level"], f["checkpoint_id"]) == ("check_failed", "red", None)
+    r = result["execution_receipt"]
+    assert r["quotes_status"] == "failed" and r["quotes_requirement"] == requirement and r["quotes_items_count"] == 0
+    assert not r["zero_executed"] and r["incomplete_check"] and r["checkpoints_checked"] == 1

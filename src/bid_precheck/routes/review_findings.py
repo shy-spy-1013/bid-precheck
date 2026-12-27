@@ -14,7 +14,8 @@ from ..authz import pages_reprocessed, require_project_role
 from ..identity import Identity, current_identity
 from ..stage1_extractor import _normalized
 from ..stage3_reviewer import manual_scope
-from .review_runs import RUN_COLUMNS, _run_payload
+from .projects import PURGE_COLUMNS, PURGE_JOIN
+from .review_runs import RUN_COLUMNS, _run_payload, attach_execution_receipts
 
 router = APIRouter(prefix="/api")
 
@@ -46,7 +47,7 @@ class InheritRequest(BaseModel):
 def _context(conn: Connection, user: Identity, run_id: UUID) -> tuple[dict, dict]:
     # 先锁项目，等待可能正在提交的清理或成员变更，再用新语句核验角色。
     project = conn.execute(
-        """SELECT p.id,p.name,p.is_drill,p.purged_at,p.bid_deadline FROM app.projects p
+        f"""SELECT p.id,p.name,p.is_drill,p.purged_at,p.bid_deadline,{PURGE_COLUMNS} FROM app.projects p {PURGE_JOIN}
              JOIN app.review_runs r ON r.tenant_id=p.tenant_id AND r.project_id=p.id
              JOIN app.project_members m ON m.tenant_id=p.tenant_id AND m.project_id=p.id
             WHERE p.tenant_id=%s AND r.id=%s AND m.user_id=%s FOR SHARE OF p""",
@@ -94,7 +95,7 @@ def results(run_id: UUID, request: Request, user: Identity = Depends(current_ide
         cp_key = (tenant, run["checkpoint_set_id"])
         batch = run["bid_batch_id"]
         cp_set = conn.execute(
-            """SELECT id,version_no,status,quote_correction_rules_json FROM app.checkpoint_sets
+            """SELECT id,version_no,status,quote_correction_rules_json,tender_switches_json,quote_requirement FROM app.checkpoint_sets
                 WHERE tenant_id=%s AND id=%s""", cp_key,
         ).fetchone()
         limits = conn.execute(
@@ -125,9 +126,10 @@ def results(run_id: UUID, request: Request, user: Identity = Depends(current_ide
             (tenant, run_id),
         ).fetchall()
         unavailable = run["started_at"] is not None and pages_reprocessed(conn, tenant, batch, run_id)
+        attach_execution_receipts(conn, tenant, [run])
         public = _run_payload(run)
         public["findings_summary"] = _public_findings(findings, purged)
-        return dict(run=public, project=project, checkpoint_set=cp_set, lot_limits=limits,
+        return dict(run=public, execution_receipt=public["execution_receipt"], project=project, checkpoint_set=cp_set, lot_limits=limits,
                     bid_documents=documents, quote_items=quotes, findings=findings,
                     page_history_unavailable=unavailable)
 
@@ -235,6 +237,8 @@ def _match(current: dict, candidates: list[dict], page_hashes: set[str], duplica
         return None, "问题级别升高"
     if not current["content_hash"] or any(s["content_hash"] != current["content_hash"] for s in pool):
         return None, "要点内容变了"
+    if any(current.get("tender_switches_json") != s.get("tender_switches_json") for s in pool):
+        return None, "项目约定变了，请重新核对"
     effective = _effective_spec(current)
     if any(effective != _effective_spec(s) for s in pool):
         return None, "要点内容变了"
@@ -273,8 +277,9 @@ def _inherit(conn: Connection, user: Identity, run: dict, *, apply: bool,
     query = """
         SELECT f.id,f.run_id,f.checkpoint_lineage_id,f.level,f.finding_type,f.base_fingerprint,
                f.checkpoint_snapshot_text,f.disposition,f.disposition_reason,f.override_evidence_refs_json,
-               f.version,c.content_hash,c.code,c.summary,c.structured_spec_json
+               f.version,c.content_hash,c.code,c.summary,c.structured_spec_json,s.tender_switches_json
           FROM app.review_findings f JOIN app.checkpoints c ON c.tenant_id=f.tenant_id AND c.id=f.checkpoint_id
+          JOIN app.checkpoint_sets s ON s.tenant_id=c.tenant_id AND s.id=c.checkpoint_set_id
          WHERE f.tenant_id=%s AND f.run_id=%s AND f.checkpoint_lineage_id IS NOT NULL
     """
     # 定点沿用只锁选中要点的相关行，同要点的其他问题仍用于判断是否存在歧义。

@@ -71,3 +71,49 @@ def test_presign_signs_browser_host_without_changing_internal_client(settings, m
     assert query["X-Amz-Signature"][0]
     assert query["response-content-type"] == ["application/pdf"]
     assert query["response-content-disposition"] == ["inline; filename*=UTF-8''%E5%8E%9F%E4%BB%B6.pdf"]
+
+
+@pytest.mark.parametrize("key", [None, "", "   "])
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_生产漏配模型在领单前拒绝启动(settings, key, concurrency):
+    from bid_precheck.app import UnsafeConfigError
+    from bid_precheck.worker import run_worker_pool
+
+    config = settings().model_copy(update=dict(llm_api_key=key, worker_concurrency=concurrency))
+    assert not config.worker_parse_only
+    with pytest.raises(UnsafeConfigError, match="合规核查模型"):
+        run_worker_pool(config)
+
+
+@pytest.mark.parametrize("env,key,parse_only", [
+    ("dev", " ", False), ("prod", None, True), ("prod", "test", True), ("prod", "test", False),
+])
+def test_默认槽位解析与模型处理器隔离(settings, monkeypatch, env, key, parse_only):
+    from threading import Event
+    from unittest.mock import Mock
+    from bid_precheck import worker
+
+    config = settings().model_copy(update=dict(app_env=env, worker_concurrency=1, worker_parse_only=parse_only,
+                                              llm_api_key=key, app_worker_password="test"))
+    stop, slots = Event(), []
+    real_handlers = Mock()
+    monkeypatch.setattr(worker, "Database", Mock())
+    monkeypatch.setattr(worker, "OpenAICompatibleModelClient", Mock())
+    monkeypatch.setattr(worker, "make_stage3_handlers", Mock(return_value=real_handlers))
+
+    def serve(slot, event, **kwargs):
+        slots.append(slot)
+        event.set()
+
+    monkeypatch.setattr(worker.ReviewWorker, "run_forever", serve)
+    worker.run_worker_pool(config, stop_event=stop)
+    slot, = slots
+    if key == "test" and not parse_only:
+        assert slot.handlers is real_handlers and slot.tender_model_client is not None
+        worker.make_stage3_handlers.assert_called_once()
+    else:
+        worker.OpenAICompatibleModelClient.assert_not_called()
+        assert slot.handlers.parse_page is not worker.fake_parse_page and slot.tender_model_client is None
+        for handler in (slot.handlers.check_checkpoint, slot.handlers.check_quotes):
+            with pytest.raises(worker.JobPermanentError, match="系统尚未配置合规核查模型，请联系管理员"):
+                handler(None)

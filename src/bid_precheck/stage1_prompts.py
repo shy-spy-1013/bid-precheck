@@ -360,7 +360,8 @@ STAGE1_ADDENDUM_SYSTEM_PROMPT = """你是中国政企招投标合规预审系统
      - modify 和 deprecate 必须原样抄回被影响旧要点的 lineage_id（终身编号），严禁编造；add 不填旧 lineage_id（由系统分配新号）。
      - 每条须给出真实的变更文件出处 source_refs（doc_id、page、10–40 字连续原文引文 quote），modify/add 须给出新版 category、severity、summary。
    - kind = "project_info"（项目信息类变更）：
-     - field 仅允许 "bid_deadline"（截标时间）或 "lot_limits"（分包预算/最高限价/异常低价线，金额统一换算为「元」）。
+     - field 仅允许 "bid_deadline"（截标时间）、"lot_limits"（分包预算/最高限价/异常低价线，金额统一换算为「元」）或 "tender_switches"（项目约定）。
+     - 项目约定 new_value 仅含明确变更的字段，未提及的字段不得覆盖。allow_import（进口产品）、allow_consortium（联合体）、qualification_docs_via_platform 取 yes/no/unknown，bidder_special_requirements、product_qualification_requirements 取 none/has_requirements/unknown，credit_check_by 取 purchaser_or_agency/bidder_screenshot/bidder_statement/unknown。明确撤销且未指定新值时填 unknown。仅限某分包的例外按要点变更记录，不要覆盖整个项目。
      - 写明 old_value、new_value、source_doc_id、source_page、quote。
 2. 不变的不报、不确定不猜：
    - 变更文件中只是重申、未发生实质变化的旧条款，不要列入 diff_items；
@@ -394,7 +395,7 @@ class AddendumCheckpointDiffDraft(_Draft):
 
 class AddendumProjectInfoDiffDraft(_Draft):
     kind: Literal["project_info"]
-    field: Literal["bid_deadline", "lot_limits"]
+    field: Literal["bid_deadline", "lot_limits", "tender_switches"]
     old_value: dict | str | None = None
     new_value: dict
     source_doc_id: UUID

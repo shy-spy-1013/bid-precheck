@@ -6,6 +6,12 @@ import {
 import { esc, formatBeijingTime, mountPdfUploader, toast } from "../ui.js";
 import { mountPreview } from "./checkpoints.js";
 
+const switches = {
+  allow_import: "允许进口产品", allow_consortium: "接受联合体投标", qualification_docs_via_platform: "通过平台提交资格材料",
+  bidder_special_requirements: "投标人特殊要求", product_qualification_requirements: "产品资质要求", credit_check_by: "信用核查方式",
+};
+const values = { yes: "是", no: "否", unknown: "尚不确定", none: "无", has_requirements: "有",
+  purchaser_or_agency: "采购人或代理机构核查", bidder_screenshot: "投标人提供截图", bidder_statement: "投标人提供声明" };
 const prices = { budget_amount_yuan: "预算", max_ceiling_price_yuan: "最高限价", min_abnormal_price_yuan: "异常低价线" };
 const groups = { project_info: "项目信息变更", modify: "修改要点", add: "新增要点", deprecate: "作废要点" };
 const levels = { red: "废标红线", yellow: "扣分提醒", commercial: "商务关注", format: "格式要求" };
@@ -33,6 +39,9 @@ function decision(item, choice, fields) {
     const local = fields.deadline;
     if (!/^\d{4}-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d$/.test(local) || !realDate(local.slice(0, 10))) return null;
     result.corrected_bid_deadline = local + ":00+08:00";
+  } else if (item.field === "tender_switches") {
+    if (!Object.keys(fields).length || Object.values(fields).some(v => !v)) return null;
+    result.corrected_tender_switches = fields;
   } else {
     const limit = { lot_code: fields.lot_code.trim() };
     if (!limit.lot_code || (!fields.budget_amount_yuan && !fields.max_ceiling_price_yuan)) return null;
@@ -56,6 +65,14 @@ function correction(item) {
   if (item.field === "bid_deadline") {
     return '<label>截标时间（北京时间，必填）<input type="datetime-local" name="deadline" required></label>';
   }
+  if (item.field === "tender_switches") {
+    return Object.keys(item.new_value).filter(k => switches[k]).map(key => {
+      const choices = key === "credit_check_by" ? ["purchaser_or_agency", "bidder_screenshot", "bidder_statement"]
+        : key.endsWith("_requirements") ? ["none", "has_requirements"] : ["yes", "no"];
+      return `<label>${switches[key]}<select name="${esc(key)}" required><option value="">请选择</option>
+        ${[...choices, "unknown"].map(v => `<option value="${v}">${values[v]}</option>`).join("")}</select></label>`;
+    }).join("");
+  }
   return `<label>分包编号<input name="lot_code" value="${esc(item.new_value.lot_code)}" required></label>
     ${Object.entries(prices).map(([key, label]) =>
       `<label>${label}（元）<input name="${key}" inputmode="decimal" placeholder="${esc(item.new_value[key])}"></label>`).join("")}
@@ -66,6 +83,8 @@ function describe(value, field) {
   if (!value) return "未填写";
   if (field === "bid_deadline") return esc(typeof value === "string" ? formatBeijingTime(value)
     : value.iso_datetime ? formatBeijingTime(value.iso_datetime) : value.raw_text);
+  if (field === "tender_switches") return Object.entries(value).filter(([key]) => switches[key])
+    .map(([key, v]) => switches[key] + "：" + esc(values[v] || "尚不确定")).join("\n");
   if (field === "lot_limits") {
     return [value.lot_code === "DEFAULT" ? "项目整体" : `分包 ${esc(value.lot_code)}`,
       ...Object.entries(prices).map(([key, label]) => `${label}：${value[key] ? esc(value[key]) + " 元" : "—"}`)].join("\n");
@@ -85,7 +104,7 @@ function card(item, detail) {
   const after = item.action === "deprecate" ? "作废此条" : describe(info ? item.new_value : item, item.field);
   const missing = item.field === "bid_deadline" && !item.new_value.iso_datetime;
   return `<article class="checkpoint-card" data-item="${esc(item.item_id)}">
-    <b>${info ? (item.field === "bid_deadline" ? "截标时间（北京时间）" : "分包预算与限价") : esc(old?.code || "新增要求")}</b>
+    <b>${info ? (item.field === "bid_deadline" ? "截标时间（北京时间）" : item.field === "tender_switches" ? "项目约定" : "分包预算与限价") : esc(old?.code || "新增要求")}</b>
     <div class="diff-compare"><div><b>原要求</b><p>${before}</p></div><div><b>变更后</b><p>${after}</p></div></div>
     <div class="stage-actions">${sources(item).map((ref, index) => `<button class="link" data-source="${index}">
       查看变更原文 · ${esc(ref.file_name || item.file_name)} 第 ${esc(ref.page)} 页</button>`).join("")}</div>
@@ -129,7 +148,7 @@ function mountComparison(host, detail, signal, save) {
     const buttons = row.querySelectorAll("[data-choice]");
     let choice;
     function validate() {
-      const fields = Object.fromEntries(Array.from(panel.querySelectorAll("input"), el => [el.name, el.value.trim()]));
+      const fields = Object.fromEntries(Array.from(panel.querySelectorAll(item.field === "tender_switches" ? "select" : "input"), el => [el.name, el.value.trim()]));
       const value = decision(item, choice, fields);
       if (value) selected.set(item.item_id, value);
       else selected.delete(item.item_id);

@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     worker_heartbeat_seconds: float = 60.0
     worker_poll_interval_seconds: float = 0.5
     worker_concurrency: int = 2
+    worker_parse_only: bool = False
     worker_retry_base_delay_seconds: float = 2.0
     worker_retry_max_delay_seconds: float = 30.0
 

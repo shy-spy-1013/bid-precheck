@@ -327,7 +327,7 @@ def document_url(document_id: UUID, request: Request, identity: Identity = Depen
     with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
         d = _load_document(conn, identity, document_id)
         if d["purged_at"] is not None:
-            raise HTTPException(410, "项目已做结标清理，原文件已删除")
+            raise HTTPException(410, "项目已标记结标清理，原文件不可访问")
     storage = request.app.state.storage
     return {"url": storage.presign_get(d["storage_path"], d["file_name"]), "expires_in": storage.expires}
 
@@ -346,7 +346,7 @@ def list_document_pages(
     with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
         d = _load_document(conn, identity, document_id)
         if d["purged_at"] is not None:
-            raise HTTPException(410, "项目已做结标清理，原文件及解析内容已删除")
+            raise HTTPException(410, "项目已标记结标清理，原文件及解析内容不可访问")
         _check_page_run(conn, identity, d["batch_id"], run_id)
         rows = conn.execute(
             """
@@ -375,7 +375,7 @@ def get_document_page(
     with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
         d = _load_document(conn, identity, document_id)
         if d["purged_at"] is not None:
-            raise HTTPException(410, "项目已做结标清理，原文件及解析内容已删除")
+            raise HTTPException(410, "项目已标记结标清理，原文件及解析内容不可访问")
         _check_page_run(conn, identity, d["batch_id"], run_id)
         row = conn.execute(
             """

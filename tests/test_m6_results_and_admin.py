@@ -4,7 +4,7 @@ import sys
 from contextlib import nullcontext
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 from uuid import UUID, uuid4
 
 import pytest
@@ -145,22 +145,26 @@ def test_同要点多问题先精确匹配冲突不沿用():
     assert rf._match(OLD, [OLD], hashes, True)[0] is None
 
 
+LAYERS = ["document_pages", "quote_items", "document_chunks", "review_findings", "audit_log_payloads"]
+
+
 @pytest.mark.parametrize("marked,legacy", [(False, 0), (True, 0), (True, 2)])
 def test_先核实标记再删分页对象(marked, legacy):
     storage, db = MagicMock(), MagicMock()
     conn = db.tenant_tx.return_value.__enter__.return_value
-    conn.execute.return_value.fetchone.side_effect = [marked, {"n": legacy}]
+    conn.execute.return_value.fetchone.side_effect = [marked, {"n": legacy}, dict.fromkeys(LAYERS, 0)]
     tenant, project = uuid4(), uuid4()
     prefix = f"tenants/{tenant}/projects/{project}/"
     paginator = storage.client.get_paginator.return_value
-    paginator.paginate.return_value = [{"Contents": [{"Key": prefix + i}]} for i in ("a", "b")]
+    paginator.paginate.side_effect = [[{"Contents": [{"Key": prefix + i}]} for i in ("a", "b")], [{}]]
     if not marked:
         with pytest.raises(ValueError):
             purge.purge_project_physical(None, storage, tenant, project, worker_db=db)
         storage.client.get_paginator.assert_not_called()
         return
     result = purge.purge_project_physical(None, storage, tenant, project, worker_db=db)
-    paginator.paginate.assert_called_once_with(Bucket=storage.bucket, Prefix=prefix)
+    assert paginator.paginate.call_args_list == [call(Bucket=storage.bucket, Prefix=prefix)] * 2
+    assert result["storage"] == {"deleted": 2, "remaining": 0}
     assert result["storage_deleted_count"] == storage.delete.call_count == 2
     assert result["legacy_quote_rows"] == legacy
     assert result["physical_cleanup_pending"] is bool(legacy)
@@ -177,7 +181,7 @@ def test_缺少后台密码只读核验并报告待清理(monkeypatch, offline):
     assert conn.execute.call_count == 2
 
 
-def test_提交后异常不回滚且日志脱敏(offline, monkeypatch, caplog):
+def test_Web只在标记事务内排队且不调用存储(offline):
     user = Identity(uuid4(), uuid4(), "甲", "乙")
     offline.app.dependency_overrides[current_identity] = lambda: user
     db = offline.app.state.db = MagicMock()
@@ -187,14 +191,12 @@ def test_提交后异常不回滚且日志脱敏(offline, monkeypatch, caplog):
         dict(name="甲", is_drill=True, purged_at=None), dict(role="admin"), None, None, dict(purged_at="now"),
     ]
 
-    def fail(*args):
-        tx.__exit__.assert_called_once_with(None, None, None)
-        raise RuntimeError("secret-12345")
-
-    monkeypatch.setattr(project_admin, "purge_project_physical", fail)
+    storage = offline.app.state.storage = MagicMock()
     r = offline.post(f"/api/projects/{uuid4()}/purge", json={"confirm_project_name": "甲"})
+    tx.__exit__.assert_called_once_with(None, None, None)
+    assert "INSERT INTO app.purge_jobs" in conn.execute.call_args.args[0]
     assert r.status_code == 200 and r.json()["physical_cleanup_pending"]
-    assert "RuntimeError" in caplog.text and "secret-12345" not in caplog.text + r.text
+    assert r.json()["purge_status"] == "pending" and not storage.mock_calls
 
 
 @pytest.mark.parametrize("args", [[], ["--project-id", str(uuid4())], ["--all-purged", "--project-id", str(uuid4())]])
@@ -217,7 +219,7 @@ def _setup(client, sql, ids, codes, *, drill=False):
                            tender=tender, tenant=ids["ta"], mode="drill" if drill else "formal")
 
 
-def _new_version(sql, p, owner, *, specs=None, budget=None, ceiling=900):
+def _new_version(sql, p, owner, *, specs=None, budget=None, ceiling=900, switches=None):
     sql.execute("UPDATE app.checkpoint_sets SET status='superseded' WHERE id=%s", (p.cp,))
     new = sql.execute(
         "INSERT INTO app.checkpoint_sets(tenant_id,project_id,source_batch_id) VALUES (%s,%s,%s) RETURNING id",
@@ -230,6 +232,8 @@ def _new_version(sql, p, owner, *, specs=None, budget=None, ceiling=900):
                   CASE WHEN code='changed' THEN repeat('f',64) ELSE content_hash END,is_drill,source_refs_json,status
            FROM app.checkpoints WHERE checkpoint_set_id=%s""", (new, p.cp),
     )
+    if switches:
+        sql.execute("UPDATE app.checkpoint_sets SET tender_switches_json=%s WHERE id=%s", (Jsonb(switches), new))
     for code, spec in (specs or {}).items():
         sql.execute("UPDATE app.checkpoints SET structured_spec_json=%s WHERE checkpoint_set_id=%s AND code=%s",
                     (Jsonb(spec), new, code))
@@ -447,6 +451,7 @@ def test_集成_演练不处置不沿用不写审计(client, superuser, data, wo
     assert client.post(p.base + "/members", json=dict(user_id=ids["ua_tech"], role="tech")).status_code == 201
     assert client.post(p.base + "/purge", json={"confirm_project_name": p.name}).status_code == 200
     assert client.get(p.base + "/audit-logs").json() == []
+    assert ReviewWorker(worker_db).run_once()
 
 
 def test_集成_未完成禁止处置与两类在途任务拦截(client, superuser, data, worker_db):
@@ -509,8 +514,19 @@ def test_集成_结标清理与旧引文残留(client, superuser, data, dev_sett
     body = {"confirm_project_name": " " + p.name + " "}
     response = client.post(p.base + "/purge", json=body)
     assert response.status_code == 200, response.text
-    result = response.json()
-    assert result["purged_at"] and result["physical_cleanup_pending"] is legacy
+    assert response.json()["purged_at"] and response.json()["purge_status"] == "pending"
+    assert response.json()["physical_cleanup_pending"] and len(keys()) == 3
+    assert ReviewWorker(worker_db, storage=storage, retry_base_delay=3600, retry_max_delay=3600).run_once()
+    detail = client.get(p.base).json()
+    assert detail["purge_status"] == ("pending" if legacy else "completed")
+    result = detail["purge_receipt"]
+    for _ in range(2):
+        row = next(r for r in client.get("/api/projects").json() if r["id"] == p.pid)
+        assert row["purge_receipt"] == client.get(p.base).json()["purge_receipt"] == result
+        assert row["purge_status"] == detail["purge_status"]
+    assert result["verified_zero_residuals"] is not legacy
+    assert all(result[name]["remaining"] == 0 for name in LAYERS)
+    assert result["physical_cleanup_pending"] is legacy
     assert result["legacy_quote_rows"] == int(legacy)
     assert result["storage_deleted_count"] == 3 and not keys()
     assert result["db_cleanup"]["document_pages"] == 2
@@ -542,16 +558,21 @@ def test_集成_结标清理与旧引文残留(client, superuser, data, dev_sett
     assert again["physical_cleanup_pending"] is legacy and not any(again["db_cleanup"].values())
 
 
-def test_集成_物理清理失败仍立即遮蔽(client, superuser, data, worker_db, monkeypatch):
+def test_集成_物理清理失败仍立即遮蔽(client, superuser, data, worker_db, monkeypatch, caplog):
     p = _setup(client, superuser, data["ids"], ["R"])
     r = _round(client, superuser, worker_db, p, legacy=True)
 
-    def unavailable(*args):
-        raise RuntimeError("模拟中断")
-
-    monkeypatch.setattr(project_admin, "purge_project_physical", unavailable)
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("secret-12345")
     result = client.post(p.base + "/purge", json={"confirm_project_name": p.name}).json()
     assert result["physical_cleanup_pending"] and result["purged_at"]
+    with monkeypatch.context() as m:
+        m.setattr(purge, "purge_project_physical", unavailable)
+        assert ReviewWorker(worker_db, retry_base_delay=3600, retry_max_delay=3600).run_once()
+    job = superuser.execute("SELECT *,available_at>heartbeat_at AS delayed FROM app.purge_jobs WHERE project_id=%s",
+                            (p.pid,)).fetchone()
+    assert job["delayed"] and job["status"] == "pending" and job["attempt_count"] == 1
+    assert "RuntimeError" in caplog.text and "secret-12345" not in caplog.text + str(job)
     assert superuser.execute("SELECT 1 FROM app.quote_items WHERE run_id=%s", (r.rid,)).fetchone()
     response = client.get(r.url + "/results")
     assert response.json()["quote_items"] == []
@@ -594,7 +615,7 @@ def test_对象部分失败保留已提交统计():
     tenant, project = uuid4(), uuid4()
     storage, db = MagicMock(), MagicMock()
     conn = db.tenant_tx.return_value.__enter__.return_value
-    conn.execute.return_value.fetchone.side_effect = [True, {"n": 1}]
+    conn.execute.return_value.fetchone.side_effect = [True, {"n": 1}, dict.fromkeys(LAYERS, 0)]
     conn.execute.return_value.rowcount = 1
     prefix = f"tenants/{tenant}/projects/{project}/"
     storage.client.get_paginator.return_value.paginate.return_value = [
@@ -627,3 +648,58 @@ def test_命令全量逐企业扫描且单项目失败继续(monkeypatch, offlin
     assert purge.main() == 1
     assert [call.args[2:] for call in clean.call_args_list] == [(tenant1, p1), (tenant2, p2)]
     assert all("purged_at IS NOT NULL" in call.args[0] for call in conn.execute.call_args_list)
+
+
+def test_集成_开关变化阻止沿用(client, data, superuser, worker_db):
+    p = _setup(client, superuser, data["ids"], ["R"])
+    first = _round(client, superuser, worker_db, p)
+    _patch(client, first.findings["R"], "human_approved")
+    _new_version(superuser, p, data["ids"]["ua_biz"], switches={"allow_import": "yes"})
+    second = _round(client, superuser, worker_db, p)
+    preview = client.get(second.url + "/inherit-preview").json()
+    assert not preview["eligible"] and "项目约定变了" in preview["ineligible"][0]["reason"]
+    assert client.post(second.url + "/inherit").json()["applied_count"] == 0
+
+
+def test_集成_清理掉线后重启回收与重复刷新(client, data, superuser, worker_db, monkeypatch):
+    import time
+    p = _setup(client, superuser, data["ids"], ["R"])
+    r = _round(client, superuser, worker_db, p)
+    storage = client.app.state.storage
+    response = client.post(p.base + "/purge", json={"confirm_project_name": p.name})
+    assert response.json()["purge_status"] == "pending"
+    with worker_db.pool.connection() as conn:
+        claimed = conn.execute("SELECT * FROM app.dequeue_purge_job('crashed')").fetchone()
+    assert client.get(p.base).json()["purge_status"] == "running"
+    superuser.execute("UPDATE app.purge_jobs SET lease_expires_at=now()-interval '1 minute' WHERE id=%s",
+                      (claimed["job_id"],))
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "delete", MagicMock(side_effect=ConnectionError("断网")))
+        assert ReviewWorker(worker_db, storage=storage, retry_max_delay=0.05).run_once()
+    pending = client.get(p.base).json()
+    assert pending["purge_status"] == "pending"
+    assert pending["purge_receipt"]["quote_items"]["deleted"] == 1
+    assert pending["purge_receipt"]["storage"]["remaining"] is None
+    assert not pending["purge_receipt"]["verified_zero_residuals"]
+    time.sleep(.06)
+    assert ReviewWorker(worker_db, storage=storage, worker_id="restart").run_once()
+    for _ in range(2):
+        detail = client.get(p.base).json()
+        result = client.get(r.url + "/results").json()["project"]
+        assert detail["purge_status"] == result["purge_status"] == "completed"
+        assert client.get(r.url).json()["execution_receipt"]["quotes_status"] == "succeeded"
+        assert detail["purge_receipt"] == result["purge_receipt"]
+        assert detail["purge_receipt"]["quote_items"]["deleted"] == 1
+        assert detail["purge_receipt"]["storage"] == {"deleted": 2, "remaining": 0}
+    row = superuser.execute("SELECT attempt_count,last_error FROM app.purge_jobs WHERE id=%s",
+                            (claimed["job_id"],)).fetchone()
+    assert row == {"attempt_count": 3, "last_error": None}
+
+
+def test_集成_旧库仅标记无任务永不误报完成(client, data, superuser):
+    p = _setup(client, superuser, data["ids"], ["R"])
+    superuser.execute("UPDATE app.projects SET purged_at=now() WHERE id=%s", (p.pid,))
+    for _ in range(2):
+        row = next(r for r in client.get("/api/projects").json() if r["id"] == p.pid)
+        assert row["purge_status"] == client.get(p.base).json()["purge_status"] == "pending"
+        assert row["purge_receipt"] == {}

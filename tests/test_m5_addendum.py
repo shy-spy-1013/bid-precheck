@@ -201,9 +201,9 @@ def locked(client, db):
     return base, url, client.get(url).json()
 
 
-def seal(client, base):
+def seal(client, base, seq=1):
     batch = client.post(base + "/batches", json=dict(
-        batch_type="addendum", addendum_seq=1, official_issued_date="2026-12-20")).json()["id"]
+        batch_type="addendum", addendum_seq=seq, official_issued_date="2026-12-20")).json()["id"]
     path = "/api/batches/" + batch
     doc = client.put(path + "/documents", content=pdf_bytes(), headers={"X-File-Name": "change.pdf"})
     assert doc.status_code == 201, doc.text
@@ -476,12 +476,12 @@ def test_重建分包保留既有分项单价而新增包为空():
                for k in ("A", "B")}
     conn, cur = Mock(), Mock()
     conn.execute.side_effect = [
-        Mock(fetchone=lambda: dict(quote_correction_rules_json={})),
+        Mock(fetchone=lambda: dict(quote_correction_rules_json={}, switches={}, quote_requirement="required")),
         [before, dict(before, lot_code="C", unit_price_limits_json=[unit_entry(lot_code="C")])],
         Mock(fetchall=lambda: [dict(BASE)]), None, Mock(fetchone=lambda: dict(id=uuid4())),
     ]
     conn.cursor.return_value = nullcontext(cur)
-    _new_set(conn, uuid4(), proposal, changes)
+    _new_set(conn, uuid4(), proposal, changes, {})
     point_sql, points = cur.executemany.call_args_list[1].args
     assert "structured_spec_json" in conn.execute.call_args_list[2].args[0]
     assert "structured_spec_json" in point_sql and point_sql.count("%s") == len(points[0])
@@ -489,3 +489,63 @@ def test_重建分包保留既有分项单价而新增包为空():
     sql, rows = cur.executemany.call_args_list[0].args
     assert "unit_price_limits_json" in sql and sql.count("%s") == len(rows[0])
     assert {row[2]: row[-1].obj for row in rows} == {"A": units, "B": [], "C": [unit_entry(lot_code="C")]}
+
+
+@pytest.mark.parametrize("field,old,summary", [
+    ("allow_import", "no", "本项目允许进口产品"),
+    ("allow_import", "yes", "第二包禁止投标人提供进口产品"),
+    ("allow_consortium", "yes", "第1包不接受以联合体形式投标"),
+    ("allow_consortium", "no", "本项目接受联合体投标"),
+])
+def test_分包约定冲突仅降级相应开关(field, old, summary):
+    from bid_precheck.stage1_extractor import resolve_effective_switches
+    from bid_precheck.stage1_prompts import TenderSwitchesDraft
+    from bid_precheck.stage3_reviewer import _excluded_by_switch
+
+    switches = {"allow_import": "no", "allow_consortium": "yes", field: old}
+    cp = dict(BASE, summary=summary)
+    assert resolve_effective_switches(switches, [dict(cp, status="deprecated")]) == switches
+    assert resolve_effective_switches(switches, [dict(cp, summary="若" + summary)]) == switches
+    effective = resolve_effective_switches(switches, [cp])
+    assert effective == {**switches, field: "unknown"} and switches[field] == old
+    condition = ("允许" if old == "no" else "禁止") + ("进口产品" if field == "allow_import" else "联合体")
+    assert _excluded_by_switch(condition, TenderSwitchesDraft(**switches))
+    assert not _excluded_by_switch(condition, TenderSwitchesDraft(**effective))
+
+
+def test_集成_报价乐观锁和多次项目约定变更保留历史(client, stage_db):
+    base, url, old = locked(client, stage_db)
+    assert old["quote_requirement"] == "required" and old["tender_switches_json"]["allow_import"] == "unknown"
+    assert client.patch(url + "/quote-requirement", json=dict(
+        expected_lock_version=old["lock_version"], quote_requirement="unknown")).status_code == 409
+    copied = client.post(url + "/copy-draft").json()
+    assert copied["tender_switches_json"] == old["tender_switches_json"]
+    assert copied["quote_requirement"] == "required"
+    path = "/api/checkpoint-sets/" + copied["id"]
+    payload = dict(expected_lock_version=copied["lock_version"], quote_requirement="unknown")
+    saved = client.patch(path + "/quote-requirement", json=payload)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["lock_version"] == copied["lock_version"] + 1
+    assert client.patch(path + "/quote-requirement", json=payload).status_code == 409
+    assert any(a["target_id"] == copied["id"] and a["payload"]["after"]["quote_requirement"] == "unknown"
+               for a in client.get(base + "/audit-logs").json() if a["action"] == "edit")
+    history = {url: "unknown", path: "unknown"}
+    for seq, expected in enumerate(["no", "yes", "no", "unknown"], 1):
+        body, doc = seal(client, base, seq)
+        item = dict(info(doc, allow_import=expected if seq != 4 else "yes"), field="tender_switches")
+        _, proposal, detail = parse(client, stage_db, base, body, [item])
+        diff, = detail["diff_items_json"]
+        assert diff["old_value"] == {"allow_import": list(history.values())[-1]}
+        choice = dict(item_id=diff["item_id"], decision="accept")
+        if seq == 4:
+            choice["decision"] = "parse_error"
+            assert client.post(proposal + "/apply", json={"decisions": [choice]}).status_code == 422
+            choice["corrected_tender_switches"] = {"allow_import": "unknown"}
+        response = client.post(proposal + "/apply", json={"decisions": [choice]})
+        assert response.status_code == 200, response.text
+        version = response.json()["checkpoint_set"]
+        assert version["quote_requirement"] == "unknown"
+        assert version["tender_switches_json"] == dict(old["tender_switches_json"], allow_import=expected)
+        history["/api/checkpoint-sets/" + version["id"]] = expected
+    for path, expected in history.items():
+        assert client.get(path).json()["tender_switches_json"]["allow_import"] == expected

@@ -7,18 +7,18 @@ import {
   findingsSummaryPills,
   formatBeijingTime,
   roleLabel,
-  runStatusBadge,
+  runStatusBadge, incomplete, purgeReceipt, purgeLabel,
 } from "../ui.js";
 
 function deriveStageText(p) {
-  if (p.purged_at) return "已结标 · 原文件已清理（只读）";
+  if (p.purged_at) return purgeLabel(p);
   const lr = p.latest_review_run;
   if (lr) {
     if (lr.cancel_requested_at && (lr.status === "queued" || lr.status === "running")) {
       return "交标前检查 · 正在取消";
     }
     if (lr.status === "queued" || lr.status === "running") return "交标前检查进行中";
-    if (lr.status === "completed") return "交标前检查已完成";
+    if (lr.status === "completed") return incomplete(lr) ? "部分或全部核查未完成，请人工核对" : "交标前检查已完成";
     if (lr.status === "cancelled") return "上一轮检查已取消";
     if (lr.status === "failed") return "上一轮检查中断";
   }
@@ -48,7 +48,7 @@ function renderFormalCard(p) {
   let lastRunHtml = `<span class="muted">尚未检查</span>`;
   if (lr) {
     if (lr.status === "completed") {
-      lastRunHtml = findingsSummaryPills(lr.findings_summary);
+      lastRunHtml = findingsSummaryPills(lr.findings_summary, lr);
     } else {
       lastRunHtml = runStatusBadge(lr);
     }
@@ -58,7 +58,6 @@ function renderFormalCard(p) {
       <div class="title">
         <span class="project-name">${esc(p.name)}</span>
         <span class="pill gray">${esc(roleLabel(p.my_role))}</span>
-        ${p.purged_at ? `<span class="pill gray">已清理</span>` : ""}
       </div>
       <div class="meta">
         <span>截标时间：${p.bid_deadline ? esc(formatBeijingTime(p.bid_deadline)) : "未填写"}</span>
@@ -66,7 +65,7 @@ function renderFormalCard(p) {
       </div>
       <div class="row"><span class="sub">招标文件</span><span>${esc(tenderSummaryText(p))}</span></div>
       <div class="row"><span class="sub">要点表</span><span>${checkpointSetBadge(p.latest_checkpoint_set)}</span></div>
-      <div class="row"><span class="sub">当前阶段</span><span>${esc(deriveStageText(p))}</span></div>
+      ${p.purged_at ? purgeReceipt(p) : `<div class="row"><span class="sub">当前阶段</span><span>${esc(deriveStageText(p))}</span></div>`}
       <div class="row"><span class="sub">最近一次检查</span><span class="result-counts">${lastRunHtml}</span></div>
     </a>
   `;
@@ -81,8 +80,9 @@ function renderDrillCard(p) {
         <span class="pill purple">演练</span>
         <span class="pill gray">${esc(roleLabel(p.my_role))}</span>
       </div>
+      ${purgeReceipt(p)}
       <div class="row"><span class="sub">当前状态</span><span>${lr ? runStatusBadge(lr) : `<span class="muted">还没开始</span>`}</span></div>
-      ${lr && lr.status === "completed" ? `<div class="row"><span class="sub">最近结果</span><span class="result-counts">${findingsSummaryPills(lr.findings_summary)}</span></div>` : ""}
+      ${lr && lr.status === "completed" ? `<div class="row"><span class="sub">最近结果</span><span class="result-counts">${findingsSummaryPills(lr.findings_summary, lr)}</span></div>` : ""}
     </a>
   `;
 }

@@ -211,6 +211,9 @@ export const editCheckpoint = (checkpointId, body, signal) =>
   apiFetch("PATCH", `/api/checkpoints/${encodeURIComponent(checkpointId)}`, body, signal);
 export const confirmPendingCheckpoints = (setId, expectedLockVersion, signal) =>
   apiFetch("POST", `${setPath(setId)}/confirm-pending`, { expected_lock_version: expectedLockVersion }, signal);
+export const setQuoteRequirement = (setId, version, value, signal) =>
+  apiFetch("PATCH", `${setPath(setId)}/quote-requirement`,
+    { expected_lock_version: version, quote_requirement: value }, signal);
 export const lockCheckpointSet = (setId, expectedLockVersion, signal) =>
   apiFetch("POST", `${setPath(setId)}/lock`, { expected_lock_version: expectedLockVersion }, signal);
 export const copyCheckpointSetDraft = (setId, signal) =>
