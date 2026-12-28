@@ -171,7 +171,7 @@ def _one_char_match(quote: str, raw: str) -> int:
     return -1
 
 
-def _evidence(ref, page, *, exact_start=None):
+def _evidence(ref, page, *, exact_start=None, allow_fuzzy: bool = True):
     compact_quote = re.sub(r"\s+", "", ref.quote)
     if not page or (exact_start is None and not 8 <= len(compact_quote) <= 100):
         return None
@@ -200,7 +200,7 @@ def _evidence(ref, page, *, exact_start=None):
                 return None
             norm_raw, orig_indices = _normalize_quote(raw)
             pos = norm_raw.find(norm_quote)
-            if pos < 0:
+            if pos < 0 and allow_fuzzy:
                 pos = _one_char_match(norm_quote, norm_raw)
             if pos < 0:
                 return None
@@ -745,9 +745,8 @@ def _counter_refs(answer, by_key):
     refs = []
     for ref in answer.evidence_refs:
         page = by_key.get((str(ref.doc_id), ref.page))
-        if page and ref.quote in (page["extracted_text"] or ""):
-            if location := _evidence(ref, page):
-                refs.append(location)
+        if location := _evidence(ref, page, allow_fuzzy=False):
+            refs.append(location)
     return refs
 
 

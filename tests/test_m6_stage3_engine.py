@@ -217,14 +217,18 @@ def test_证据页码和报价页行号兼容数字串(raw, expected):
         assert type(value) is int and value == expected
 
 
-@pytest.mark.parametrize("raw", [True, False, 5.0, 0, -1, "0", "-1", "+5", "5.0", "第5页", "５", "", None])
-def test_证据页码和报价页行号仅行号可空(raw):
+@pytest.mark.parametrize("raw,empty_row", [
+    (None, True), (0, True), ("0", True), (" 0 ", True), ("000", True),
+    (True, False), (False, False), (5.0, False), (0.0, False), (-1, False), ("-1", False),
+    ("+5", False), ("5.0", False), ("第5页", False), ("５", False), ("", False),
+])
+def test_证据页码和报价页行号仅行号可空(raw, empty_row):
     with pytest.raises(ValidationError) as exc:
         _review_with_page(raw)
     assert exc.value.errors()[0]["loc"] == ("evidence_refs", 0, "page")
     for field in ("page_no", "row_no"):
         data = json.dumps({"items": [{**ROW, field: raw}]})
-        if field == "row_no" and raw is None:
+        if field == "row_no" and empty_row:
             assert QuoteExtractOutput.model_validate_json(data).items[0].row_no is None
             continue
         with pytest.raises(ValidationError) as exc:
@@ -1599,6 +1603,32 @@ def test_红线反方复核只接受已核实引文或缺失类(settings, counte
     assert [f.level for f in result.findings] == ([expected] if expected else [])
     if expected:
         assert len(result.findings[0].evidence_refs_json) == int(counter == TEXT)
+
+
+@pytest.mark.parametrize("raw,quote,level", [
+    ("营业执照有效期至2026年12\n月31日", "营业执照有效期至2026年12月31日", "red"),
+    ("营业执照有效期至２０２６年 12月31日", "营业执照有效期至2026年12月31日", "red"),
+    ("营业执照有效期至2026年12\n月31日", "营业执照有校期至2026年12月31日", "need_human"),
+])
+def test_反方复核允许跨行与全半角但不容忍单字替换(settings, raw, quote, level):
+    page = dict(PAGE, extracted_text=TEXT + "\n" + raw)
+
+    def respond(req):
+        recheck = req.purpose == "stage3_checkpoint_recheck"
+        ref = dict(doc_id=str(DOC), page=2, quote=quote if recheck else TEXT)
+        return json.dumps(dict(status="gap" if recheck else "pass", diff_reason="证照期限核查",
+                               evidence_refs=[ref]))
+
+    result = review_single_checkpoint(CP, [page], tenant_id="t", model_client=FakeModelClient(settings, respond),
+                                      red_pass_recheck=True)
+    finding, = result.findings
+    assert finding.level == level
+    if level == "red":
+        evidence, = finding.evidence_refs_json
+        assert evidence["bid_page"] == 2
+    else:
+        assert not finding.evidence_refs_json
+        assert "引文未能自动核实，请人工核对原文" in finding.diff_reason
 
 
 @pytest.mark.parametrize("reason,severity,attempts", [

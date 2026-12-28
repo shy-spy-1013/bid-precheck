@@ -414,10 +414,30 @@ def _topic_conflict(left: str, right: str) -> bool:
     return False
 
 
-def _cross_duplicate(a: CheckpointDraft, b: CheckpointDraft) -> bool:
-    # 同类星号已按更严格的摘要门槛核对，不能再用引文放宽或混入普通项。
-    if a.category == b.category and (a.is_star_clause or b.is_star_clause):
+def _same_category_star_duplicate(a: CheckpointDraft, b: CheckpointDraft) -> bool:
+    if a.severity != b.severity or a.scope != b.scope or a.proof_required != b.proof_required:
         return False
+    short_q, long_q = sorted((_quote_text(cp.source_refs[0].quote) for cp in (a, b)), key=len)
+    if not short_q or (short_q != long_q and not (len(short_q) >= 12 and short_q in long_q)):
+        return False
+    short_r, long_r = sorted((_quote_text(cp.requirement or "") for cp in (a, b)), key=len)
+    if len(short_r) < 16:
+        return False
+    if SequenceMatcher(None, short_r, long_r, autojunk=False).ratio() < 0.85:
+        # 跨段截断时，只允许足够长且高度一致的前缀。
+        if (len(short_r) < 24
+                or SequenceMatcher(None, short_r, long_r[:len(short_r)], autojunk=False).ratio() < 0.90):
+            return False
+    # 双星号要求业务数值完全一致。省略 overlap，避免用标题相似度否决已核实的要求。
+    return _compatible_content(a, b)
+
+
+def _cross_duplicate(a: CheckpointDraft, b: CheckpointDraft) -> bool:
+    if a.category == b.category:
+        if a.is_star_clause != b.is_star_clause:
+            return False
+        if a.is_star_clause and b.is_star_clause:
+            return _same_category_star_duplicate(a, b)
     short, long = sorted((_quote_text(cp.source_refs[0].quote) for cp in (a, b)), key=len)
     if not short:
         return False

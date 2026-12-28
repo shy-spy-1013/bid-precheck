@@ -99,8 +99,8 @@ def test_阶段一提示词指纹():
         STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, STAGE1_ADDENDUM_SYSTEM_PROMPT,
     )] == [
         "b8a066648e1c25d99323dd719eb68920f137edb1eb02351cea32b406b2529293",
-        "898bcaffdc5b64e6538f20ffb611eba64dbc2622258e923077adb1f436ac42bf",
-        "d420356a1707963f2b928d6150301df3bacfc1c328d1e45eb5141cc5945863a0",
+        "408c24ebc12e94b3b549dc7451d53adadc20af242359334aa5db75e4424c770f",
+        "55574840c7b7a60e4b227c6ae018ce5953e4955b03ba51dece20c5df92ac3f84",
         "053bd59f3c3e9a5b6af7350dd48e8d58e10a9a27d93ff63ef18d4dffb9a8b289",
         "71484e2af45239f26d775dad6778a9a04121f1fd530ef637604101618e1f1ce6",
     ]
@@ -111,7 +111,8 @@ def test_分段和补捞区分模板必交项与纯废标总则(prompt):
     assert 'authority="reference_template" 的格式与附件样例，仅跳过空白模板中的示例占位文字与无废标后果的排版样例' in prompt
     assert "必交函件、声明函、承诺书、填报项" in prompt
     assert "「未提供/未按要求响应即投标无效/废标/拒绝」的条款，仍须按红线/扣分规则正常提取定级，不得一概压成 format" in prompt
-    assert '「某章/某方案 ★ 指标不满足即被拒绝」「修改招标需求无效」）标 "non_bid_rule"' in prompt
+    assert ('「某类/某章/某方案 ★ 指标不满足即被拒绝（如『★ 货物指标不满足将导致投标被拒绝』）」'
+            '「修改招标需求无效」）标 "non_bid_rule"') in prompt
 
 
 def test_分段将明确否决和强制持证上岗要求单独定为红线():
@@ -1731,6 +1732,45 @@ def test_星号跨页分包标记或数字隔离及同引文跨分类合并(chan
 def test_星号不沿用普通条款较宽松的合并门槛(brief, full):
     items = [dict(cp(ref(), summary=s), is_star_clause=True) for s in (brief, full)]
     result, _ = extract([page(1, TEXT)], dict(checkpoints=items))
+    assert len(result.checkpoints) == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("brief,full", [
+    ("投标人须在合同签订后30天内完成全部设备安装",
+     "投标人必须在合同签订后30天内完成全部设备的安装"),
+    ("投标人须在合同签订后30天内完成全部设备安装和调试",
+     "投标人须在合同签订后30天内完成全部设备安装和调试，确保系统能够正常运行并达到验收标准"),
+])
+def test_同页同类星号标题不同但要求相似或截断时保留完整要求和双出处(brief, full, reverse):
+    quote = "合同签订后30天内完成全部设备安装"
+    extended = "投标人须在" + quote + "和调试"
+    a = dict(cp(ref(quote=quote), summary="设备安装期限"), category="技术要求",
+             is_star_clause=True, requirement=brief)
+    b = dict(a, source_refs=[ref(quote=extended)], summary="履约时间承诺", requirement=full)
+    result, _ = extract([page(1, extended)], dict(checkpoints=[b, a] if reverse else [a, b]))
+    row, = result.checkpoints
+    assert row["structured_spec_json"]["requirement"] == full
+    assert {r["quote"] for r in row["source_refs_json"]} == {quote, extended}
+    assert all(r["is_star_clause"] for r in row["source_refs_json"])
+
+
+@pytest.mark.parametrize("change", [
+    dict(requirement="投标人须在合同签订后60天内完成全部设备安装"),
+    dict(summary="服务完成期限"),
+    dict(requirement="投标人须在合同签订后30天内完成全部设备安装，另附清单"),
+    dict(requirement=None, summary="投标人须在合同签订后30天内完成全部设备安装"),
+    dict(is_star_clause=False, summary="货物交付期限"), dict(proof_required="statement"), dict(scope="non_bid_rule"),
+    dict(severity="yellow"), dict(requirement="投标人须在合同签订后30天内完成现场人员培训"),
+    dict(source_refs=[ref(quote="合同签订后30天内")]),
+])
+def test_同页同类星号缺少充分依据或要求冲突时不合并(change):
+    requirement = "投标人须在合同签订后30天内完成全部设备安装"
+    a = dict(cp(ref(quote=requirement), summary="货物交付"), category="技术要求",
+             is_star_clause=True, requirement=requirement)
+    b = dict(a, summary="履约时间承诺")
+    b.update(change)
+    result, _ = extract([page(1, requirement)], dict(checkpoints=[a, b]))
     assert len(result.checkpoints) == 2
 
 

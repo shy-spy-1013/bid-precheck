@@ -1,6 +1,7 @@
 """阶段 3 已定稿提示词及严格输出契约。"""
 
 import math
+import re
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -191,7 +192,18 @@ def _decimal_str(value: object) -> str | None:
     raise ValueError("仅接受字符串、有限数字或空值")
 
 
+def _parse_optional_row_no(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value == 0:
+        return None
+    if isinstance(value, str) and re.fullmatch(r"0+", value.strip()):
+        return None
+    return value
+
+
 OptionalDecimalStr = Annotated[str | None, BeforeValidator(_decimal_str)]
+OptionalRowNo = Annotated[PageInt | None, BeforeValidator(_parse_optional_row_no)]
 
 
 class QuoteExtractItemDraft(_Draft):
@@ -200,7 +212,7 @@ class QuoteExtractItemDraft(_Draft):
     row_type: Literal["detail", "subtotal", "lot_total", "grand_total"]
     bid_doc_id: UUID
     page_no: PageInt
-    row_no: PageInt | None = None
+    row_no: OptionalRowNo = None
     item_name: str | None = None
     unit_price: OptionalDecimalStr = None
     quantity: OptionalDecimalStr = None
