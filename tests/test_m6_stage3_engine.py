@@ -102,13 +102,13 @@ def test_配置与契约(settings):
         STAGE3_RED_PASS_RECHECK_TAIL_PROMPT, STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT,
         STAGE3_BATCH_RECHECK_TAIL_PROMPT,
     )] == [
-        "508760144fb5d79f3dfd60de00126834ff4bfaa605fff50c7a0e5032342f2cd0",
+        "6a02e965343c59d22ce42166b7f33dbddb34a28c877cacdb6719ad9360a2c78e",
         "e10994790506c786dc77f46b0d29bf147f546cb853b506b47185b45759bde3da",
         "5b89d871668a732f6fcc7cf90e092d0d6c32daad9ce719c1c30e56b0d574cc84",
-        "0dfbef03f027444ecdd2c4881b3269591aea3e039a63557b3dee23bae0ba56f2",
-        "de43c21879f87c3b08afcb45cc60ad65d65c6512d39103fdc4a9c0d181344df0",
-        "7d8754245a422349b78ca4ffe2d9577c30bd5ed9408001f6a8441a0ca7255088",
-        "5d2159fb25be88e0d0b740e9e1f842b08305d193ca73212636feb318d43361c5",
+        "0d1d26aafe3277698480d917be8c3525a96df6e0951080f85c499586579ad409",
+        "d8b95df6a4ced2a4bd7a8416d9a1857a3c0df8a6e43b7a26594c827a5e0d354e",
+        "3b7a9066bb3cefc960caee8e7ca08d50315dfd1217d0f06694aa7e0785daa0b5",
+        "9f7c6adcd55845f8d42d705c16d5616c97cfe4ac7ccb1777c5866ebbee8403ba",
     ]
     assert not VlmPageOutput(readable=True).footer_is_pure_boilerplate
     for schema, value in [
@@ -123,32 +123,57 @@ def test_配置与契约(settings):
 @pytest.mark.parametrize("prompt", [STAGE3_CHECKPOINT_SYSTEM_PROMPT, STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT])
 def test_初审和复核只查客观缺项并豁免低风险条款(prompt):
     assert "或属于主观评分优劣判断" not in prompt
-    for rule in ("不做评标打分或方案质量评价", "必含专题、子项或要素逐一列出", "逐项核对投标文件是否都有实质内容",
+    for rule in ("不做评标打分或方案质量评价", "必含专题、子项或要素逐一列出并逐项核对",
                  '缺任意一项明确列名的子项或客观量化指标（人数/天数/证照/合同），必须判 "gap"',
-                 "diff_reason 逐项写明已写哪几项、缺哪几项", '质量优劣评价时，才判 "pass"，不得判 "need_human"',
-                 '未主张享受时按「前提不适用」判 "pass"',
+                 "diff_reason 逐项写明已写哪几项、缺哪几项",
+                 '全部列名子项均已写出对应内容、仅剩质量优劣评价时，才判 "pass"，不得判 "need_human"',
+                 '前提不成立时直接判 "pass"，diff_reason 必须写「前提不适用」', "未主张享受的非强制优先采购/可选加分项",
                  'commercial 或 format 且 proof_required="none"', "整体接受合同条款且正文无相反冲突",
-                 '字体字号/行距/电子包容量要求时，直接判 "pass"，不得判 "need_human"'):
+                 '字体字号/行距/电子包容量要求，直接判 "pass"，不得判 "need_human"'):
         assert rule in prompt
 
 
 @pytest.mark.parametrize("prompt", [STAGE3_CHECKPOINT_SYSTEM_PROMPT, STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT])
 def test_初审和复核从严核查模板中的红线(prompt):
-    assert '若 authority="reference_template" 且本身非 red、无 ★/▲，仅核验是否缺必交表格/函件' in prompt
-    assert "已定级为 red 或涉及 ★ 或 front_table/specific_requirement/unknown 的条款一律照常从严核查" in prompt
+    assert 'authority="reference_template" 且本身非 red、无 ★/▲ 时，仅核验是否缺必交表格/函件' in prompt
+    assert "已定级为 red、涉及 ★ 或属 front_table/specific_requirement/unknown 的条款一律照常从严核查" in prompt
+
+
+def test_初审和复核禁止用偏离表响应替代独立函件():
+    assert (
+        "明确要求单独提供承诺函/声明函或加盖公章时，仅在偏离表勾选「无偏离/响应」"
+        '或概括响应不能替代，全书未见对应函件须判 "gap"'
+    ) in STAGE3_CHECKPOINT_SYSTEM_PROMPT
+    for tail in (STAGE3_RED_PASS_RECHECK_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT):
+        assert "以偏离表响应替代明确要求的独立承诺函/声明函" in tail
 
 
 def test_初审不得放行缺扫描件或遗漏关键交付环节的响应():
     prompt = STAGE3_CHECKPOINT_SYSTEM_PROMPT
     assert "明确要求随标附签章彩色扫描件或证件原件扫描件" in prompt
-    assert '仅在正文提供纯文字格式页且全书可读扫描页均无对应扫描件的，不得判 "pass"' in prompt
-    assert "核心交付路径/前置验收地点与要求明显冲突、超期或缺失关键环节" in prompt
-    assert '即使同条其他次要要求已响应，仍须判 "gap"，不要因「口径待定」或「部分响应」判 "need_human"' in prompt
+    assert '仅在正文提供纯文字格式页且全书可读扫描页均无对应扫描件，不得判 "pass"' in prompt
+    gap = prompt.split('凡满足以下情形必须直接判 "gap"，不得保守判 "need_human"：', 1)[1].split('"need_human"：', 1)[0]
+    assert "核心交付路径/前置验收地点与要求明显冲突、超期或缺失关键环节（即使同条其他次要要求已响应）" in gap
 
 
-@pytest.mark.parametrize("prompt", [STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT])
-def test_批量初审和复核均须判定关键交付环节缺失(prompt):
-    assert "核心交付路径/前置验收环节明显缺失或冲突的（即使同条其他次要要求已响应），必须直接判 gap" in prompt
+def test_批量初审和复核均须判定关键交付环节缺失():
+    assert "核心交付路径/前置验收环节" in STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT
+    assert "符合系统规则 gap 条件直接判 gap、不得保守判 need_human" in STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT
+    assert "核心交付路径与前置验收环节冲突或缺失" in STAGE3_BATCH_RECHECK_TAIL_PROMPT
+    assert '确有实锤才翻判 "gap"' in STAGE3_BATCH_RECHECK_TAIL_PROMPT
+
+
+def test_初审和复核保留证照与标准编号():
+    assert "涉及证照/标准时保留原文编号或代号" in STAGE3_CHECKPOINT_SYSTEM_PROMPT
+    for tail in (STAGE3_RED_PASS_RECHECK_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT):
+        assert "涉及证照/标准保留原文编号或代号" in tail
+
+
+def test_各模式尾部不重复系统规则():
+    for tail in (STAGE3_RED_PASS_RECHECK_TAIL_PROMPT, STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT,
+                 STAGE3_BATCH_RECHECK_TAIL_PROMPT):
+        assert "【一、安全与适用前提" not in tail
+        assert "【二、区块效力与范围边界" not in tail
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -198,8 +223,8 @@ def test_单审和批审仅通过时归一化空等级(level):
 def test_通过时仍拒绝未知等级():
     with pytest.raises(ValidationError, match="literal_error"):
         CheckpointReviewOutput(status="pass", level="green", diff_reason="符合")
-    for prompt in (STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT, STAGE3_BATCH_RECHECK_TAIL_PROMPT):
-        assert "status 为 pass 时 level 必须填 null" in prompt
+    assert "status 为 pass 时 level 填 null" in STAGE3_BATCH_CHECKPOINT_TAIL_PROMPT
+    assert 'gap 的 level 按要点级别填 "red" 或 "yellow"，pass 填 null' in STAGE3_BATCH_RECHECK_TAIL_PROMPT
 
 
 def _review_with_page(raw):
@@ -1595,7 +1620,7 @@ def test_红线反方复核只接受已核实引文或缺失类(settings, counte
     assert [r.purpose for r in requests] == ["stage3_checkpoint"] + ["stage3_checkpoint_recheck"] * 2
     assert all(r.system_prompt == STAGE3_CHECKPOINT_SYSTEM_PROMPT for r in requests)
     prompt = requests[0].user_prompt
-    assert STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT in STAGE3_RED_PASS_RECHECK_TAIL_PROMPT
+    assert STAGE3_RED_PASS_RECHECK_TAIL_PROMPT in STAGE3_RED_PASS_RECHECK_SYSTEM_PROMPT
     assert all(r.user_prompt == prompt + "\n" + STAGE3_RED_PASS_RECHECK_TAIL_PROMPT for r in requests[1:])
     assert 'condition="供应商为代理商"' in prompt and 'proof_required="evidence_doc"' in prompt
     assert ">随标附营业执照</checkpoint>" in prompt
@@ -1762,7 +1787,8 @@ def test_总开关紧邻概览且初审反方完全一致(settings, switches):
     for req in requests:
         assert all(term in req.system_prompt for term in (
             "<tender_switches>", "前提不适用", "可能属于", "need_human", "unreadable_pages",
-            "计算机病毒", "文档损坏", "可读页面中未见该证明材料", "更换清晰扫描件", "协商确定",
+            '绝不等同于电子文件感染病毒或损坏，不得据此对防病毒/文档未损坏条款判 "gap"',
+            "可读页面中未见该证明材料", "更换清晰扫描件", "协商确定",
         ))
 
 

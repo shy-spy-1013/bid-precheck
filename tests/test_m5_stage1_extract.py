@@ -26,7 +26,8 @@ from bid_precheck.stage1_extractor import (
 from bid_precheck.stage1_prompts import (
     STAGE1_ADDENDUM_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT, STAGE1_SEGMENT_SYSTEM_PROMPT,
     STAGE1_SWITCHES_SYSTEM_PROMPT, STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, TenderSwitchesDraft,
-    CheckpointDraft, DeadlineDraft, LotLimitDraft, OutlineItemDraft, RescueExtractionOutput,
+    CheckpointDraft, DeadlineDraft, LotLimitDraft, OutlineItemDraft, QuoteCorrectionOverrideDraft,
+    RescueExtractionOutput,
     RescueLegendItem, SegmentExtractionOutput, SourceRefDraft, UnitPriceLimitsOutput,
 )
 from bid_precheck.stage3_reviewer import review_single_checkpoint
@@ -99,8 +100,8 @@ def test_阶段一提示词指纹():
         STAGE1_UNIT_PRICE_LIMITS_SYSTEM_PROMPT, STAGE1_ADDENDUM_SYSTEM_PROMPT,
     )] == [
         "b8a066648e1c25d99323dd719eb68920f137edb1eb02351cea32b406b2529293",
-        "408c24ebc12e94b3b549dc7451d53adadc20af242359334aa5db75e4424c770f",
-        "55574840c7b7a60e4b227c6ae018ce5953e4955b03ba51dece20c5df92ac3f84",
+        "767d9ee90889b3f650c54e28c1cf2180c047691a0f6945e48492b517d17c021c",
+        "5c8857c7a39bb43e5a4b60fbb4a90b115a9a30fc6efb8e8e375f6b69a14d49cd",
         "053bd59f3c3e9a5b6af7350dd48e8d58e10a9a27d93ff63ef18d4dffb9a8b289",
         "71484e2af45239f26d775dad6778a9a04121f1fd530ef637604101618e1f1ce6",
     ]
@@ -108,40 +109,62 @@ def test_阶段一提示词指纹():
 
 @pytest.mark.parametrize("prompt", [STAGE1_SEGMENT_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT])
 def test_分段和补捞区分模板必交项与纯废标总则(prompt):
-    assert 'authority="reference_template" 的格式与附件样例，仅跳过空白模板中的示例占位文字与无废标后果的排版样例' in prompt
-    assert "必交函件、声明函、承诺书、填报项" in prompt
-    assert "「未提供/未按要求响应即投标无效/废标/拒绝」的条款，仍须按红线/扣分规则正常提取定级，不得一概压成 format" in prompt
+    template = prompt.rsplit("reference_template", 1)[1].splitlines()[0]
+    assert "仅跳过空白占位" in template
+    assert "无废标后果的排版样例" in template
+    if prompt == STAGE1_SEGMENT_SYSTEM_PROMPT:
+        assert "必交函件、声明函、承诺书、填报项" in template
+        assert "「未提供/未按要求响应即投标无效/废标/拒绝」的条款，仍须按红线/扣分规则正常提取定级，不得一概压成 format" in template
+    else:
+        assert "必交函件/声明函/承诺书/填报项" in template
+        assert "未提供/未响应即无效/废标/拒绝的条款仍按红线/扣分正常提取定级" in template
+    excluded = prompt.rsplit('"non_bid_rule"', 1)[1].splitlines()[0]
+    assert "纯废标总则" in excluded
     assert ('「某类/某章/某方案 ★ 指标不满足即被拒绝（如『★ 货物指标不满足将导致投标被拒绝』）」'
-            '「修改招标需求无效」）标 "non_bid_rule"') in prompt
+            '「修改招标需求无效」') in excluded
 
 
 def test_分段将明确否决和强制持证上岗要求单独定为红线():
     assert "实质性负偏离否决后果的条款（即使未标 ★，或由 ▲ 单项/累计触发否决）" in STAGE1_SEGMENT_SYSTEM_PROMPT
     assert "资格与强制持证上岗硬门槛" in STAGE1_SEGMENT_SYSTEM_PROMPT
-    assert "均须单独抽取并标为 red，不得归为 yellow 或 commercial" in STAGE1_SEGMENT_SYSTEM_PROMPT
+    assert "均须单独抽取并标 red，不得归为 yellow 或 commercial" in STAGE1_SEGMENT_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize("prompt", [STAGE1_SEGMENT_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT])
 def test_分段和补捞同步区分报价评分与合同管理范围(prompt):
-    rules = prompt.split('以下条款也标 scope="non_bid_rule"：')[1].split("- proof_required")[0]
-    for rule in ("最高限制单价超限", "异常低价现场审查", "评标价格分计算公式",
-                 "仍须正常提取 lot_limits、unit_price_limits 与 is_star_clause", "偏离扣分总则",
-                 '未列明具体必含子项的纯主观优劣评价标 "non_bid_rule"',
-                 "必须包含的专题、方案章节或要素清单", "缺失某项即扣分或不得分",
-                 '证照、业绩合同、人数/天数等客观项，必须标 "in_bid"',
-                 "无 ★/▲ 且无废标后果", "履约保证金退付", "字体字号行距、电子包文件容量",
-                 '核心总交货期、总工期、交付路径、前置验收地点、免费质保期底线、投标有效期仍须标 "in_bid"'):
-        assert rule in rules
+    scope = prompt.split("- scope", 1)[1].split("- proof_required", 1)[0]
+    in_bid = scope.split('"in_bid"', 1)[1].split('"manual_seal"', 1)[0]
+    excluded = scope.split('"non_bid_rule"', 1)[1]
+    for rule in ("单价超限", "价格分公式", "纯评标汇总规则", "常规合同管理细则", "纯文本无法核验的排版", "is_star_clause"):
+        assert rule in excluded
+    if prompt == STAGE1_SEGMENT_SYSTEM_PROMPT:
+        assert "核心交货期、总工期、安装调试与验收期限、交付路径、前置验收地点、免费质保期底线、投标有效期" in in_bid
+        assert "必含专题/方案章节/要素清单或证照、业绩合同、人数/天数等客观项" in in_bid
+        for rule in ("最高限制单价超限", "异常低价现场审查", "仍须正常提取 lot_limits、unit_price_limits 与 is_star_clause",
+                     "偏离扣分总则", "未列明具体必含子项的纯主观优劣评价", "无 ★/▲ 且无废标后果",
+                     "履约保证金退付", "字体字号行距、电子包容量"):
+            assert rule in excluded
+    else:
+        assert "核心交货/工期/交付路径/前置验收/质保底线/有效期及评分列名必含子项与客观项" in in_bid
+        assert "无必含子项的主观评价、无 ★/▲ 常规合同管理细则" in excluded
+        assert "排版容量要求；仍保留原定级与 is_star_clause" in excluded
 
 
 @pytest.mark.parametrize("prompt", [STAGE1_SEGMENT_SYSTEM_PROMPT, STAGE1_RESCUE_SYSTEM_PROMPT])
 def test_分段和补捞同步使用总开关前提与分级例外(prompt):
     for rule in ('bidder_special_requirements="none"', 'product_qualification_requirements="none"',
-                 'allow_import="yes"', 'credit_check_by="purchaser_or_agency"', 'scope="non_bid_rule"',
-                 'proof_required="evidence_doc"', 'severity="yellow"', "控股管理关系表", "平台入库条件",
-                 "条件写成「无前提」", "非法定代表人", "强制采购节能", "拟享受中小企业政策",
-                 "普通售后响应、安装培训安排不得标 red", "验收期限仍按红线规则处理"):
+                 'allow_import="yes"', 'allow_consortium="no"', 'qualification_docs_via_platform="yes"',
+                 'credit_check_by="purchaser_or_agency"', 'scope="non_bid_rule"', "unknown 不推断",
+                 "控股管理关系表》）时标 yellow，不得标 red", "平台入库条件", "一律归 yellow，不得抬为 red",
+                 "严禁写成「无前提」，确无前提才填「无前提」", "非法定代表人", "强制采购节能", "中小企业政策",
+                 "验收期限仍按红线处理"):
         assert rule in prompt
+    if prompt == STAGE1_SEGMENT_SYSTEM_PROMPT:
+        assert '仅明示随标附截图标 proof_required="evidence_doc"，仅书面声明标 "statement"' in prompt
+        assert "普通售后响应、安装培训安排不得标 red" in prompt
+    else:
+        assert "仅明示随标附截图标 evidence_doc，仅书面声明标 statement" in prompt
+        assert "普通售后响应/安装培训不得标 red" in prompt
 
 
 def test_总开关只提一次并贯穿各段与补捞且不影响目录():
@@ -315,6 +338,71 @@ def test_阶段一指定空值等同缺省():
     empty = SegmentExtractionOutput(checkpoints=[], lot_limits=None, outline_items=None)
     assert empty.lot_limits == empty.outline_items == []
     assert RescueExtractionOutput(checkpoints=[], skipped_legends=None).skipped_legends == []
+
+
+@pytest.mark.parametrize("conflict,expected", [
+    (True, None),
+    ([" 依次修正 ", False, {"text": "书面确认"}], "依次修正；书面确认"),
+    ({"required": False, "text": " 按顺序修正 "}, "按顺序修正"),
+])
+def test_报价修正展示文本忽略布尔值(conflict, expected):
+    draft = QuoteCorrectionOverrideDraft(
+        source={"doc_id": "D1", "page": 18, "quote": " 报价表 "},
+        rules=[" 以大写为准 ", "以单价为准"],
+        multi_conflict=conflict, confirmation={"required": True, "text": " 书面确认 "},
+    )
+    assert draft.source == "D1 第18页 报价表"
+    assert draft.rules == [{"order": 1, "text": "以大写为准"}, {"order": 2, "text": "以单价为准"}]
+    assert draft.multi_conflict == expected
+    assert draft.confirmation == "书面确认"
+
+
+@pytest.mark.parametrize("rules,expected", [
+    (None, []), (False, []), ("  ", []),
+    (" 以大写为准 ", [{"order": 1, "text": "以大写为准"}]),
+    ({"order": 7, "text": "原规则"}, [{"order": 7, "text": "原规则"}]),
+    ([True, {"order": 7, "text": "原规则"}, ["比例", 1.5], " "],
+     [{"order": 7, "text": "原规则"}, {"order": 3, "text": "比例；1.5"}]),
+])
+def test_报价修正规则转数组并保留原序号(rules, expected):
+    draft = QuoteCorrectionOverrideDraft(
+        source=[" 前附表 ", None, {"source_page": " 19 "}, False], rules=rules,
+    )
+    assert draft.source == "前附表；第19页"
+    assert draft.rules == expected
+
+
+@pytest.mark.parametrize("source", ["", None, "  ", False, {}, []])
+def test_报价修正直接构造仍拒绝空来源(source):
+    with pytest.raises(ValidationError) as exc:
+        QuoteCorrectionOverrideDraft(source=source, rules=[{"order": 1, "text": "以大写为准"}])
+    assert exc.value.errors()[0]["loc"] == ("source",)
+
+
+@pytest.mark.parametrize("override", [
+    {}, {"source": None, "rules": []}, {"source": [False], "rules": [" ", None, True]},
+])
+def test_分段提取忽略空壳报价修正(override):
+    data = dict(checkpoints=[], quote_correction_override=override)
+    assert SegmentExtractionOutput.model_validate_json(json.dumps(data)).quote_correction_override is None
+
+
+def test_分段提取有报价修正规则时补来源且不改输入():
+    rule = {"order": 1, "text": "以大写为准"}
+    override = {"source": None, "rules": [rule]}
+    result = SegmentExtractionOutput(checkpoints=[], quote_correction_override=override)
+    assert result.quote_correction_override.source == "招标文件约定"
+    assert result.quote_correction_override.rules == [rule]
+    assert override == {"source": None, "rules": [rule]}
+
+
+def test_报价修正直接构造和分段空壳均拒绝未知字段():
+    with pytest.raises(ValidationError) as exc:
+        QuoteCorrectionOverrideDraft(source="报价表", rules=[], extra=True)
+    assert exc.value.errors()[0]["type"] == "extra_forbidden"
+    with pytest.raises(ValidationError) as exc:
+        SegmentExtractionOutput(checkpoints=[], quote_correction_override={"source": None, "rules": [], "extra": True})
+    assert any(error["type"] == "extra_forbidden" for error in exc.value.errors())
 
 
 @pytest.mark.parametrize("schema,payload", [
