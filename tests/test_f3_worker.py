@@ -31,13 +31,12 @@ from bid_precheck.worker import (
     QuoteItemDraft,
     ReviewWorker,
     fake_check_checkpoint,
-    fake_check_quotes,
     fake_parse_page,
     main as worker_main,
     run_worker_pool,
 )
 
-from .conftest import _env, login
+from .conftest import login
 
 
 # ---------- 辅助函数 ----------
@@ -142,28 +141,23 @@ def _seed_checkpoint_set(
     return {"id": cp_set_id, "checkpoint_ids": cp_ids}
 
 
-def _drain(worker: ReviewWorker, *, max_steps: int = 100) -> int:
+def _drain(worker: ReviewWorker, *, max_steps: int = 100, until=None) -> int:
     steps = 0
-    while steps < max_steps and worker.run_once():
-        steps += 1
+    idle_deadline = None
+    while steps < max_steps:
+        if worker.run_once():
+            steps += 1
+            idle_deadline = None
+            continue
+        if until is None or until():
+            break
+        # 其他事务持锁时出队可能暂时为空。只在调用方明确需要终态时等待。
+        if idle_deadline is None:
+            idle_deadline = time.monotonic() + 5
+        assert time.monotonic() < idle_deadline, "队列持续空闲，目标状态仍未到达"
+        time.sleep(.01)
     assert steps < max_steps, "Worker 循环步数超出预期，疑似未收敛"
     return steps
-
-
-@pytest.fixture
-def worker_db(dev_settings):
-    s = Settings(
-        app_env="dev",
-        dev_identity_switch=True,
-        dev_identities_file=dev_settings.dev_identities_file,
-        app_worker_password=_env()["APP_WORKER_PASSWORD"],
-    )
-    db = Database(s.worker_conninfo(), min_size=1, max_size=6, name="test-worker")
-    db.open()
-    try:
-        yield db
-    finally:
-        db.close()
 
 
 # ---------- 1. 配置与权限边界 ----------
@@ -460,16 +454,21 @@ def test_心跳续租会刷新租约到期时间(client, data, superuser, worker
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_set["id"], "entry_mode": "formal"},
     ).json()
 
+    assert run["id"]
     observed = {}
 
     def slow_parse(ctx: JobContext) -> ParsedPageResult:
         first = superuser.execute(
             "SELECT heartbeat_at, lease_expires_at FROM app.review_jobs WHERE id = %s", (ctx.job_id,)
         ).fetchone()
-        time.sleep(1.5)
-        second = superuser.execute(
-            "SELECT heartbeat_at, lease_expires_at FROM app.review_jobs WHERE id = %s", (ctx.job_id,)
-        ).fetchone()
+        deadline = time.monotonic() + 5
+        while True:
+            second = superuser.execute(
+                "SELECT heartbeat_at, lease_expires_at FROM app.review_jobs WHERE id = %s", (ctx.job_id,)
+            ).fetchone()
+            if second["heartbeat_at"] > first["heartbeat_at"] or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
         observed["hb_advanced"] = second["heartbeat_at"] > first["heartbeat_at"]
         observed["lease_extended"] = second["lease_expires_at"] > first["lease_expires_at"]
         return fake_parse_page(ctx)
@@ -501,6 +500,7 @@ def test_Worker崩溃超时重领与最后一条任务耗尽重试原子收尾(c
         json={"bid_batch_id": bid["id"], "checkpoint_set_id": cp_set["id"], "entry_mode": "formal"},
     ).json()
 
+    assert run["id"]
     worker1 = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="w-crash-1")
     worker2 = ReviewWorker(worker_db, handlers=JobHandlers(), worker_id="w-recover-2")
 
@@ -1352,8 +1352,8 @@ def test_任务重试按指数退避写入available_at_到期前不被领走(cli
     w = ReviewWorker(
         worker_db,
         worker_id="backoff-w",
-        retry_base_delay=0.25,
-        retry_max_delay=1.0,
+        retry_base_delay=30,
+        retry_max_delay=120,
         handlers=JobHandlers(check_checkpoint=flaky_cp),
     )
     assert w.run_once() is True  # prepare_run
@@ -1368,23 +1368,36 @@ def test_任务重试按指数退避写入available_at_到期前不被领走(cli
         "lease_expires_at = now() + interval '60 seconds', heartbeat_at = now(), attempt_count = 1 WHERE id = %s",
         (cp_job_id,),
     )
-    w._execute_claimed_job(uuid.UUID(ids["ta"]), cp_job_id)  # 第 1 次失败 -> 退避 0.25s
+    def assert_delay(since, seconds):
+        assert superuser.execute(
+            "SELECT available_at BETWEEN %s + make_interval(secs => %s) "
+            "AND clock_timestamp() + make_interval(secs => %s) AS delayed "
+            "FROM app.review_jobs WHERE id = %s", (since, seconds, seconds, cp_job_id),
+        ).fetchone()["delayed"]
+
+    def make_due():
+        superuser.execute(
+            "UPDATE app.review_jobs SET available_at = now() WHERE id = %s", (cp_job_id,),
+        )
+
+    # 用数据库时钟夹住写入时刻，验证退避长度后直接推进到可领取状态。
+    before = superuser.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
+    w._execute_claimed_job(uuid.UUID(ids["ta"]), cp_job_id)
     assert attempts == 1
-    assert superuser.execute(
-        "SELECT available_at > now() AS delayed FROM app.review_jobs WHERE id = %s",
-        (cp_job_id,),
-    ).fetchone()["delayed"] is True
+    assert_delay(before, 30)
 
     # 先消费 check_quotes，再验证退避期间 check_checkpoint 不会被提前领走
     assert w.run_once() is True  # check_quotes
     assert w.run_once() is False  # 退避未到期
 
-    time.sleep(0.32)
-    assert w.run_once() is True  # 第 2 次失败 -> 退避翻倍为 0.50s
+    make_due()
+    before = superuser.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
+    assert w.run_once() is True
     assert attempts == 2
+    assert_delay(before, 60)
     assert w.run_once() is False  # 退避未到期
 
-    time.sleep(0.58)
+    make_due()
     assert w.run_once() is True  # 第 3 次成功 -> completed
     assert attempts == 3
     detail = client.get(f"/api/review-runs/{run['id']}").json()

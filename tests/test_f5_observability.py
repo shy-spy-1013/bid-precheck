@@ -1,6 +1,5 @@
 """F5 可观测性与操作记录闭环：F4 Span 父子树防泄密、audit 主副表单向写入与只读查询接口。"""
 
-import hashlib
 import io
 import json
 import logging

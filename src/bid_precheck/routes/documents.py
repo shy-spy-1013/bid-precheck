@@ -17,9 +17,11 @@
 """
 
 import hashlib
+import logging
 import os
 import tempfile
 import unicodedata
+from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -39,6 +41,7 @@ from ..pdfcheck import RejectedFile, inspect_pdf
 from ..storage import object_key
 from ..tracing import span
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
 DOC_COLUMNS = "d.id, d.batch_id, d.file_name, d.sha256, d.page_count, d.uploaded_at"
@@ -50,6 +53,10 @@ class NewBatch(BaseModel):
     batch_type: Literal["tender_init", "addendum", "bid"]
     addendum_seq: int | None = Field(default=None, gt=0, le=2_147_483_647)
     official_issued_date: date | None = None
+
+
+class SealConfirmation(BaseModel):
+    expected_document_ids: list[UUID]
 
 
 def _require_not_purged(project: dict) -> None:
@@ -118,18 +125,24 @@ def list_batches(project_id: UUID, request: Request, identity: Identity = Depend
     return batches
 
 
-def _change_status(request: Request, identity: Identity, batch_id: UUID, to: str) -> dict:
+def _change_status(request: Request, identity: Identity, batch_id: UUID, to: str,
+                   confirmation: SealConfirmation | None = None) -> dict:
     with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
         b = load_batch(conn, identity, batch_id, lock=True)
         _require_not_purged(b)
         if b["status"] != "uploading":
             raise HTTPException(409, "这一批已经封存或放弃，不能再改")
         if to == "sealed":
-            n = conn.execute(
-                "SELECT count(*) AS n FROM app.documents WHERE tenant_id = %s AND batch_id = %s",
+            # 与上传落库、删除共用批次锁。别人更换了同名文件时数量可能不变，按编号核对。
+            rows = conn.execute(
+                "SELECT id FROM app.documents WHERE tenant_id = %s AND batch_id = %s",
                 (identity.tenant_id, batch_id),
-            ).fetchone()["n"]
-            if n == 0:
+            ).fetchall()
+            if confirmation is not None:
+                expected = confirmation.expected_document_ids
+                if len(rows) != len(expected) or {row["id"] for row in rows} != set(expected):
+                    raise HTTPException(409, "文件清单与确认时不一致，请刷新后重新核对")
+            if not rows:
                 raise HTTPException(409, "这一批还没有文件，不能开始")
         conn.execute(
             "UPDATE app.document_batches SET status = %s WHERE tenant_id = %s AND id = %s",
@@ -139,9 +152,10 @@ def _change_status(request: Request, identity: Identity, batch_id: UUID, to: str
 
 
 @router.post("/batches/{batch_id}/seal")
-def seal_batch(batch_id: UUID, request: Request, identity: Identity = Depends(current_identity)) -> dict:
-    """封存：文件清单定死，之后才能解析（界面上的「开始拆解」「开始检查」）。"""
-    return _change_status(request, identity, batch_id, "sealed")
+def seal_batch(batch_id: UUID, request: Request, identity: Identity = Depends(current_identity),
+               confirmation: SealConfirmation | None = None) -> dict:
+    """封存前核对页面上已确认的文件编号，兼容未提供清单的旧客户端。"""
+    return _change_status(request, identity, batch_id, "sealed", confirmation)
 
 
 @router.post("/batches/{batch_id}/abort")
@@ -198,20 +212,42 @@ def _precheck(request: Request, identity: Identity, batch_id: UUID, file_name: s
         return _check_upload(conn, identity, batch_id, file_name, sha256, lock=False)
 
 
-def _insert_locked(request: Request, identity: Identity, batch_id: UUID, doc_id: UUID, file_name: str,
+def _insert_locked(conn, identity: Identity, batch_id: UUID, doc_id: UUID, file_name: str,
                    sha256: str, pages: int, key: str) -> dict:
-    with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
-        b = _check_upload(conn, identity, batch_id, file_name, sha256, lock=True)
-        row = conn.execute(
-            f"""
-            INSERT INTO app.documents AS d (id, tenant_id, project_id, batch_id, file_name, storage_path, sha256, page_count)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING {DOC_COLUMNS}
-            """,
-            (doc_id, identity.tenant_id, b["project_id"], batch_id, file_name, key, sha256, pages),
-        ).fetchone()
-        if not b["is_drill"]:
-            audit.write(conn, identity, b["project_id"], "document", doc_id, "upload")
+    b = _check_upload(conn, identity, batch_id, file_name, sha256, lock=True)
+    row = conn.execute(
+        f"""
+        INSERT INTO app.documents AS d (id, tenant_id, project_id, batch_id, file_name, storage_path, sha256, page_count)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING {DOC_COLUMNS}
+        """,
+        (doc_id, identity.tenant_id, b["project_id"], batch_id, file_name, key, sha256, pages),
+    ).fetchone()
+    if not b["is_drill"]:
+        audit.write(conn, identity, b["project_id"], "document", doc_id, "upload")
+    return row
+
+
+def _store_document(request: Request, identity: Identity, project_id: UUID, batch_id: UUID,
+                    file_name: str, sha256: str, pages: int, tmp: Path) -> dict:
+    storage = request.app.state.storage
+    doc_id = uuid4()
+    key = object_key(identity.tenant_id, project_id, batch_id, doc_id)
+
+    def discard():
+        try:
+            storage.delete(key)
+        except Exception as exc:
+            logger.warning("上传对象清理失败，结标清理时再处理（%s）", type(exc).__name__)
+
+    # 同一个工作线程负责写入与补偿，避免等待方取消时误删正在入库的文件。
+    with ExitStack() as rollback:
+        rollback.callback(discard)  # 存储端可能在写入成功后才超时。
+        storage.put_file(key, tmp)
+        with request.app.state.db.tenant_tx(identity.tenant_id) as conn:
+            row = _insert_locked(conn, identity, batch_id, doc_id, file_name, sha256, pages, key)
+            # 开始提交后若丢失回执，无法排除提交已成功，保留对象供核对或结标清理。
+            rollback.pop_all()
         return row
 
 
@@ -235,8 +271,6 @@ async def upload_document(
 
     fd, tmp_name = tempfile.mkstemp(prefix="upload-", suffix=".pdf")
     tmp = Path(tmp_name)
-    key: str | None = None
-    stored = False
     try:
         with span("upload.receive") as s:
             h = hashlib.sha256()
@@ -260,21 +294,14 @@ async def upload_document(
 
         await run_in_threadpool(_precheck, request, identity, batch_id, file_name, sha256)
 
-        doc_id = uuid4()
-        key = object_key(identity.tenant_id, batch["project_id"], batch_id, doc_id)
-        await run_in_threadpool(request.app.state.storage.put_file, key, tmp)
-        stored = True
-        row = await run_in_threadpool(_insert_locked, request, identity, batch_id, doc_id, file_name, sha256, pages, key)
-        stored = False   # 已入库，不再清理
-        return row
+        return await run_in_threadpool(
+            _store_document, request, identity, batch["project_id"], batch_id, file_name, sha256, pages, tmp,
+        )
     finally:
-        tmp.unlink(missing_ok=True)
-        if stored and key:
-            # 存进对象存储了但没入库（重复、批次被封存等）：把对象删掉
-            try:
-                await run_in_threadpool(request.app.state.storage.delete, key)
-            except Exception:
-                pass   # 删不掉只会留下一个无主对象，结标清理时按项目前缀整体清掉
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("上传临时文件清理失败（%s）", type(exc).__name__)
 
 
 # ---------- 删除、下载 ----------
@@ -316,8 +343,8 @@ def delete_document(document_id: UUID, request: Request, identity: Identity = De
             audit.write(conn, identity, d["project_id"], "document", document_id, "delete")
     try:
         request.app.state.storage.delete(d["storage_path"])
-    except Exception:
-        pass   # 数据库里已删；对象删不掉只会留下无主对象，结标清理时按项目前缀清掉
+    except Exception as exc:
+        logger.warning("已移除文件的对象清理失败，结标清理时再处理（%s）", type(exc).__name__)
     return {"id": document_id, "deleted": True}
 
 

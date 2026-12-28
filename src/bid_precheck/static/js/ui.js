@@ -1,4 +1,4 @@
-import { confirmBidDeadline, deleteDocument, sealBatch, uploadDocument } from "./api.js";
+import { ApiError, UploadUnconfirmedError, confirmBidDeadline, deleteDocument, sealBatch, uploadDocument } from "./api.js";
 
 import { dissolve } from "./motion.js";
 
@@ -238,6 +238,8 @@ export function auditActionLabel(action) {
 export function mountPdfUploader(container, opts) {
   const state = {
     batchId: opts.batchId || null,
+    projectId: null,
+    stale: false,
     sealed: false,
     busy: false,
     items: (opts.initialDocs || []).map((d) => ({
@@ -252,7 +254,7 @@ export function mountPdfUploader(container, opts) {
 
   async function processFiles(fileList) {
     const files = Array.from(fileList || []);
-    if (!files.length || state.sealed) return;
+    if (!files.length || state.sealed || needsRefresh()) return;
     if (state.busy) {
       toast("正在上传中，请稍候这一批传完再继续添加");
       return;
@@ -263,6 +265,7 @@ export function mountPdfUploader(container, opts) {
       if (!state.batchId) {
         const created = await opts.ensureBatch();
         state.batchId = created.batchId;
+        state.projectId = created.projectId;
       }
       for (const file of files) {
         if (!container.isConnected) return;
@@ -294,13 +297,14 @@ export function mountPdfUploader(container, opts) {
           if (opts.onChanged) opts.onChanged(getUploadedDocs());
         } catch (err) {
           if (err.name === "AbortError") return;
-          entry.status = "error";
+          entry.status = err instanceof UploadUnconfirmedError ? "unconfirmed" : "error";
           entry.error = err.detail || err.message || "上传失败";
         }
         renderWidget();
       }
     } catch (err) {
       if (err.name === "AbortError") return;
+      if (!state.batchId && !opts.canRetryBatch && uncertainWrite(err)) state.stale = true;
       toast(err.detail || err.message || "暂时无法上传文件，请稍后重试");
     } finally {
       state.busy = false;
@@ -312,9 +316,18 @@ export function mountPdfUploader(container, opts) {
     return state.items.filter((x) => x.status === "done" && x.doc).map((x) => x.doc);
   }
 
+  function needsRefresh() {
+    return state.stale || state.items.some((item) => item.status === "unconfirmed");
+  }
+
+  function uncertainWrite(err) {
+    return err instanceof ApiError &&
+      (err.status < 300 || err.status >= 500 || [404, 408, 409].includes(err.status));
+  }
+
   async function handleRemove(localId) {
     const idx = state.items.findIndex((x) => x.localId === localId);
-    if (idx < 0 || state.busy || state.sealed) return;
+    if (idx < 0 || state.busy || state.sealed || needsRefresh()) return;
     const item = state.items[idx];
     if (item.status === "error") {
       state.items.splice(idx, 1);
@@ -330,6 +343,7 @@ export function mountPdfUploader(container, opts) {
         if (opts.onChanged) opts.onChanged(getUploadedDocs());
       } catch (err) {
         if (err.name === "AbortError") return;
+        if (uncertainWrite(err)) state.stale = true;
         toast(err.detail || err.message || "删除失败");
       } finally {
         state.busy = false;
@@ -340,7 +354,7 @@ export function mountPdfUploader(container, opts) {
 
   async function handleSeal() {
     const uploaded = getUploadedDocs();
-    if (!state.batchId || !uploaded.length || state.busy || state.sealed) return;
+    if (!state.batchId || !uploaded.length || state.busy || state.sealed || needsRefresh()) return;
     const missing = state.items.filter((item) => item.status === "error");
     if (missing.length && !window.confirm(
       `以下 ${missing.length} 份文件未上传成功：\n${missing.map((item) => item.name).join("\n")}\n\n只封存已上传的 ${uploaded.length} 份文件吗？封存后不能再补传。`
@@ -348,7 +362,7 @@ export function mountPdfUploader(container, opts) {
     state.busy = true;
     renderWidget();
     try {
-      await sealBatch(state.batchId);
+      await sealBatch(state.batchId, uploaded.map(doc => doc.id));
       dissolve(container.querySelector('[data-seal="1"]'));
       state.sealed = true;
       renderWidget();
@@ -357,6 +371,7 @@ export function mountPdfUploader(container, opts) {
       }
     } catch (err) {
       if (err.name === "AbortError") return;
+      if (!state.sealed && uncertainWrite(err)) state.stale = true;
       toast(err.detail || err.message || "封存失败");
       state.busy = false;
       renderWidget();
@@ -365,6 +380,7 @@ export function mountPdfUploader(container, opts) {
 
   function renderWidget() {
     const uploaded = getUploadedDocs();
+    const mustRefresh = needsRefresh();
     const failedCount = state.items.filter((item) => item.status === "error").length;
     const totalPages = uploaded.reduce((sum, d) => sum + (d.page_count || 0), 0);
     const listHtml = state.items.map((item) => {
@@ -378,20 +394,21 @@ export function mountPdfUploader(container, opts) {
             </div>
           </div>`;
       }
-      if (item.status === "error") {
+      if (item.status === "error" || item.status === "unconfirmed") {
+        const uncertain = item.status === "unconfirmed";
         return `
           <div class="file-item">
             <div>
-              <div>${fileIcon} ${esc(item.name)} <span class="pill red">未上传</span></div>
+              <div>${fileIcon} ${esc(item.name)} <span class="pill red">${uncertain ? "待核对" : "未上传"}</span></div>
               <div class="hint" style="color:var(--red)">${esc(item.error)}</div>
             </div>
-            <button type="button" class="link" data-remove="${item.localId}">移除</button>
+            ${uncertain || mustRefresh ? "" : `<button type="button" class="link" data-remove="${item.localId}">移除</button>`}
           </div>`;
       }
       return `
         <div class="file-item">
-          <div>${fileIcon} ${esc(item.name)} <span class="muted">· ${item.doc.page_count} 页 · 已保存</span></div>
-          ${state.sealed ? `<span class="pill green">已锁定清单</span>` : `<button type="button" class="link danger" data-remove="${item.localId}" ${state.busy ? "disabled" : ""}>删除</button>`}
+          <div>${fileIcon} ${esc(item.name)} <span class="muted">· ${item.doc.page_count} 页 · ${state.stale ? "待核对" : "已保存"}</span></div>
+          ${state.sealed ? `<span class="pill green">已锁定清单</span>` : `<button type="button" class="link danger" data-remove="${item.localId}" ${state.busy || mustRefresh ? "disabled" : ""}>删除</button>`}
         </div>`;
     }).join("");
 
@@ -401,17 +418,21 @@ export function mountPdfUploader(container, opts) {
           <path d="M4 19v5q0 3 3 3h18q3 0 3-3v-5"/><path d="M16 20V4m-6 6 6-6 6 6"/>
         </svg>
         把 PDF 文件拖到这里，或
-        <button type="button" class="link" data-pick="1" ${state.busy || state.sealed ? "disabled" : ""}>选择 PDF 文件</button>
+        <button type="button" class="link" data-pick="1" ${state.busy || state.sealed || mustRefresh ? "disabled" : ""}>选择 PDF 文件</button>
         <input type="file" accept=".pdf,application/pdf" multiple data-input="1" style="display:none">
         <div class="hint">${esc(opts.hint || "只接受 PDF，单文件上限 500 MB；可一次多选或分次添加。")}</div>
       </div>
       ${failedCount && !state.sealed ? `<div class="warn-box">有 ${failedCount} 份文件未上传成功，请核对文件清单后再封存。</div>` : ""}
+      ${mustRefresh && !state.busy ? `<div role="alert" class="warn-box">${state.stale ? "文件清单可能已变化，请重新核对后再操作。" : "有文件可能已保存，请核对清单后再封存。"}
+        ${state.projectId ? `<a href="#/projects/${encodeURIComponent(state.projectId)}">回到项目核对文件</a>`
+          : '<button type="button" class="link" data-reload-files>刷新文件清单</button>'}</div>` : ""}
       ${state.items.length ? `<div class="file-list">${listHtml}</div>` : ""}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:12px;flex-wrap:wrap">
-        <span class="hint" style="margin:0">${uploaded.length ? `已传 ${uploaded.length} 份，共 ${totalPages} 页` : "请先上传至少 1 份有效 PDF"}</span>
+        <span class="hint" style="margin:0">${mustRefresh ? "请先核对文件清单" :
+          uploaded.length ? `已传 ${uploaded.length} 份，共 ${totalPages} 页` : "请先上传至少 1 份有效 PDF"}</span>
         <div style="display:flex;gap:8px">
           ${opts.cancelButtonHtml || ""}
-          <button type="button" class="primary" data-seal="1" ${!uploaded.length || state.busy || state.sealed ? "disabled" : ""}>
+          <button type="button" class="primary" data-seal="1" ${!uploaded.length || state.busy || state.sealed || mustRefresh ? "disabled" : ""}>
             ${state.busy ? "处理中..." : esc(opts.sealLabel || "确认并封存")}
           </button>
         </div>
@@ -422,6 +443,7 @@ export function mountPdfUploader(container, opts) {
     const pickBtn = container.querySelector('[data-pick="1"]');
     const dropzone = container.querySelector('[data-drop="1"]');
     const sealBtn = container.querySelector('[data-seal="1"]');
+    container.querySelector("[data-reload-files]")?.addEventListener("click", () => location.reload());
 
     if (pickBtn && input) {
       pickBtn.addEventListener("click", () => input.click());
@@ -433,7 +455,7 @@ export function mountPdfUploader(container, opts) {
     if (dropzone) {
       dropzone.addEventListener("dragover", (ev) => {
         ev.preventDefault();
-        if (!state.busy && !state.sealed) dropzone.classList.add("dragover");
+        if (!state.busy && !state.sealed && !needsRefresh()) dropzone.classList.add("dragover");
       });
       dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
       dropzone.addEventListener("drop", (ev) => {

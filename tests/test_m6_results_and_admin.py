@@ -22,7 +22,7 @@ from bid_precheck.routes import project_admin, review_findings as rf
 from bid_precheck.worker import FindingDraft, JobHandlers, ParsedPageResult, QuoteItemDraft, ReviewWorker
 
 from .conftest import login
-from .test_f3_worker import _create_sealed_batch, _drain, _new_project, _seed_checkpoint_set, worker_db
+from .test_f3_worker import _create_sealed_batch, _drain, _new_project, _seed_checkpoint_set
 from .test_m5_addendum import seal
 
 
@@ -247,6 +247,14 @@ def _new_version(sql, p, owner, *, specs=None, budget=None, ceiling=900, switche
     p.cp = str(new)
 
 
+def _finish_round(worker, sql, rid):
+    def terminal():
+        row = sql.execute("SELECT status FROM app.review_runs WHERE id=%s", (rid,)).fetchone()
+        return row["status"] not in ("queued", "running")
+
+    _drain(worker, until=terminal)
+
+
 def _round(client, sql, db, p, *, levels=None, reasons=None, changed=False, legacy=False, pause=False):
     batch = _create_sealed_batch(client, p.pid, "bid", [2])["id"]
     doc = sql.execute("SELECT id FROM app.documents WHERE batch_id=%s", (batch,)).fetchone()["id"]
@@ -281,7 +289,7 @@ def _round(client, sql, db, p, *, levels=None, reasons=None, changed=False, lega
     if pause:
         assert worker.run_once()
         return worker, rid
-    _drain(worker)
+    _finish_round(worker, sql, rid)
     resp = client.get(url + "/results")
     assert resp.status_code == 200, resp.text
     result = resp.json()
@@ -470,7 +478,7 @@ def test_集成_未完成禁止处置与两类在途任务拦截(client, superus
     assert not client.get(url + "/inherit-preview").json()["eligible"]
     body = dict(confirm_project_name=p.name)
     assert client.post(p.base + "/purge", json=body).status_code == 409
-    _drain(worker)
+    _finish_round(worker, superuser, rid)
     assert client.get(url).json()["status"] == "completed"
     change, _ = seal(client, p.base)
     job = client.post(p.base + "/addendum-proposals", json=change)
@@ -643,7 +651,7 @@ def test_命令全量逐企业扫描且单项目失败继续(monkeypatch, offlin
     monkeypatch.setattr(purge, "_short_pool", lambda _: nullcontext(db))
     settings = offline.app.state.settings.model_copy(update={"app_worker_password": "test"})
     monkeypatch.setattr(purge, "Settings", lambda: settings)
-    monkeypatch.setattr(purge, "ObjectStorage", lambda _: None)
+    monkeypatch.setattr(purge, "ObjectStorage", lambda _: MagicMock())
     conn = db.tenant_tx.return_value.__enter__.return_value
     conn.execute.return_value.fetchall.side_effect = [[dict(id=p1)], [dict(id=p2)]]
     clean = MagicMock(side_effect=[RuntimeError(), dict(physical_cleanup_pending=False)])
@@ -684,7 +692,12 @@ def test_集成_清理掉线后重启回收与重复刷新(client, data, superus
     assert pending["purge_receipt"]["quote_items"]["deleted"] == 1
     assert pending["purge_receipt"]["storage"]["remaining"] is None
     assert not pending["purge_receipt"]["verified_zero_residuals"]
-    time.sleep(.06)
+    deadline = time.monotonic() + 5
+    while not superuser.execute(
+        "SELECT available_at <= now() AS due FROM app.purge_jobs WHERE id=%s", (claimed["job_id"],),
+    ).fetchone()["due"]:
+        assert time.monotonic() < deadline
+        time.sleep(.01)
     assert ReviewWorker(worker_db, storage=storage, worker_id="restart").run_once()
     for _ in range(2):
         detail = client.get(p.base).json()

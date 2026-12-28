@@ -231,7 +231,7 @@ def _extract_chars_and_images_locked(
                     raw_text = tp.get_text_range(0, n)
                     if len(raw_text) == n:
                         for idx, ch in enumerate(raw_text):
-                            if ch == "\x00":
+                            if ch == "\x00" or 0xD800 <= ord(ch) <= 0xDFFF:
                                 continue
                             box = None if ch.isspace() else _char_box_safe(tp, idx)
                             chars.append((ch, box))
@@ -255,7 +255,8 @@ def _extract_chars_and_images_locked(
                                     chars.append((ch, None if ch.isspace() else box))
                                     idx += 2
                                     continue
-                            if 0xDC00 <= code <= 0xDFFF:
+                            # 未配对的代理码不能写入 UTF-8 文本，跳过时保留其余字符的原始下标。
+                            if 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
                                 idx += 1
                                 continue
                             ch = chr(code)
@@ -458,6 +459,7 @@ def make_native_parse_handler(
                 page["sha256"],
                 page["storage_path"],
                 project_id=getattr(ctx, "project_id", None),
+                should_stop=ctx.should_stop,
             ) as local_pdf:
                 if ctx.should_stop():
                     raise PageFastFail("本次页面读取已中止，请重新检查")
@@ -473,7 +475,7 @@ def make_native_parse_handler(
                         local_pdf, page["page_no"], tenant_id=ctx.tenant_id, vlm_client=vlm_client,
                         dpi=settings.vlm_render_dpi, header_crop_ratio=opts.header_crop_ratio,
                         footer_crop_ratio=opts.footer_crop_ratio,
-                        reasoning_effort=settings.stage3_vlm_reasoning_effort,
+                        reasoning_effort=settings.stage3_vlm_reasoning_effort, should_stop=ctx.should_stop,
                     )
         except ObjectNotFoundError as e:
             raise PageFastFail(MISSING_PDF) from e

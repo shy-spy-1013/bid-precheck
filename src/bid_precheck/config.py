@@ -46,19 +46,19 @@ class Settings(BaseSettings):
     # 两者均为非表所有者、无 BYPASSRLS。各进程只在构造自身连接信息时要求对应密码。
     app_web_password: str | None = None
     app_worker_password: str | None = None
-    db_pool_min: int = 1
-    db_pool_max: int = 10
+    db_pool_min: int = Field(default=1, ge=0)
+    db_pool_max: int = Field(default=10, ge=1)
 
     # 后台 Worker（F3）
-    worker_pool_min: int = 1
-    worker_pool_max: int = 10
-    worker_lease_seconds: int = 300
-    worker_heartbeat_seconds: float = 60.0
-    worker_poll_interval_seconds: float = 0.5
-    worker_concurrency: int = 2
+    worker_pool_min: int = Field(default=1, ge=0)
+    worker_pool_max: int = Field(default=10, ge=1)
+    worker_lease_seconds: int = Field(default=300, ge=10, le=3600)
+    worker_heartbeat_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    worker_poll_interval_seconds: float = Field(default=0.5, gt=0, allow_inf_nan=False)
+    worker_concurrency: int = Field(default=2, ge=1)
     worker_parse_only: bool = False
-    worker_retry_base_delay_seconds: float = 2.0
-    worker_retry_max_delay_seconds: float = 30.0
+    worker_retry_base_delay_seconds: float = Field(default=2.0, allow_inf_nan=False)
+    worker_retry_max_delay_seconds: float = Field(default=30.0, allow_inf_nan=False)
 
     # 只有创建真实模型客户端时才需要密钥。
     llm_base_url: str = "https://api.deepseek.com"
@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     presign_expires_seconds: int = 300
 
     # 单个上传文件上限：500 MB（可通过环境变量覆写）
-    upload_max_bytes: int = 500 * 1024 * 1024
+    upload_max_bytes: int = Field(default=500 * 1024 * 1024, ge=1)
 
     @model_validator(mode="after")
     def _validate_llm_settings(self) -> "Settings":
@@ -142,7 +142,13 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _validate_f4_settings(self) -> "Settings":
+    def _validate_runtime_settings(self) -> "Settings":
+        if self.db_pool_min > self.db_pool_max:
+            raise ValueError("db_pool_min 不能超过 db_pool_max")
+        if self.worker_pool_min > max(self.worker_pool_max, self.worker_concurrency + 2):
+            raise ValueError("worker_pool_min 不能超过实际连接池容量")
+        if self.worker_heartbeat_seconds >= self.worker_lease_seconds / 2:
+            raise ValueError("worker_heartbeat_seconds 必须小于租约时长的一半")
         if not (0.0 <= self.header_crop_ratio < 0.5):
             raise ValueError("header_crop_ratio 必须在 [0.0, 0.5) 之间")
         if not (0.0 <= self.footer_crop_ratio < 0.5):

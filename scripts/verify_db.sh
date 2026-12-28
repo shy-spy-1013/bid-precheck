@@ -11,7 +11,7 @@ check() { # check 名称 期望值 实际值
 }
 su() { docker compose exec -T db psql -U postgres -d bid_precheck -Atq -c "$1" 2>&1; }
 # 从另一个临时容器连库，走网络 + 密码校验（容器内部的 127.0.0.1 是免密的，测不出密码对不对）
-as() { docker run --rm --network bid-precheck_default -e PGPASSWORD="$2" pgvector/pgvector:pg17 psql -h db -U "$1" -d bid_precheck -Atq -c "$3" 2>&1; }
+as() { docker run --rm --network "${COMPOSE_PROJECT_NAME:-bid-precheck}_default" -e PGPASSWORD="$2" pgvector/pgvector:pg17 psql -h db -U "$1" -d bid_precheck -Atq -c "$3" 2>&1; }
 
 echo "== 建库字符集（PostgreSQL 16 起不能再用 SHOW lc_ctype，改查 pg_database）"
 check "数据库编码是 UTF8" "UTF8" "$(su "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = 'bid_precheck'")"

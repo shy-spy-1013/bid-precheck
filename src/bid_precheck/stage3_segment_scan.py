@@ -6,6 +6,7 @@ from collections import deque
 from concurrent.futures import CancelledError, FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from decimal import Decimal
+from threading import Event
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -179,9 +180,10 @@ def scan_bid_segments(
     cost = Decimal(0)
     failure = None
     pending = {}
+    failed = Event()
 
     def stopped():
-        return should_stop is not None and should_stop()
+        return failed.is_set() or (should_stop is not None and should_stop())
 
     def charge(amount):
         nonlocal cost
@@ -203,6 +205,7 @@ def scan_bid_segments(
                     build_scan_user_prompt(segment, batches[i]),
                     response_model=SegmentScanOutput, max_tokens=16384, purpose="stage3_segment_scan",
                     cache_key=cache_keys[segment.seg_id], reasoning_effort=reasoning_effort,
+                    should_stop=stopped,
                 )
                 pending[pool.submit(call, request)] = (segment, i, attempt)
             if not pending:
@@ -238,7 +241,10 @@ def scan_bid_segments(
                             if page.gid in valid and found.get(page.gid) != "high":
                                 found[page.gid] = page.relevance
 
-    if stopped():
+            if failure is not None:
+                failed.set()  # 正在等待限额或退避的同组请求不再发送。
+
+    if should_stop is not None and should_stop():
         failure = CancelledError()
     if failure is not None:
         # 上层仅补记未回调的部分。

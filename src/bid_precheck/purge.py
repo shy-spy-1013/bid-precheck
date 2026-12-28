@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from uuid import UUID
 
 import psycopg
@@ -176,9 +176,8 @@ def main() -> int:
     if args.all_purged and not args.tenant_id and not os.getenv("PURGE_CATALOG_DSN"):
         parser.error("全库扫描需要 PURGE_CATALOG_DSN，或加 --tenant-id 限定企业")
     settings = Settings()
-    storage = ObjectStorage(settings)
     pending = False
-    with _short_pool(settings.worker_conninfo()) as db:
+    with closing(ObjectStorage(settings)) as storage, _short_pool(settings.worker_conninfo()) as db:
         targets = _all_purged(db, args.tenant_id) if args.all_purged else [(args.tenant_id, args.project_id)]
         for tenant, project in targets:
             try:

@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
@@ -227,8 +227,7 @@ class TenderExecution:
                    WHERE tenant_id=%s AND id=%s""", (len(rows), self.tenant_id, self.job_id),
             )
         parse = self.worker.handlers.parse_page
-        cache = None
-        try:
+        with ExitStack() as resources:
             # 直接构造 ReviewWorker 时，F3 的空白页替身不能用于真实招标书。
             if parse is fake_parse_page and any(row["parse_status"] != "ok" for row in rows):
                 from .pdf_cache import PdfDiskCache
@@ -237,9 +236,11 @@ class TenderExecution:
 
                 settings = Settings()
                 storage = ObjectStorage(settings)
+                resources.callback(storage.close)
                 cache = PdfDiskCache(storage, root_dir=settings.pdf_cache_dir,
                                      max_bytes=settings.pdf_cache_max_bytes,
                                      ttl_seconds=settings.pdf_cache_ttl_seconds)
+                resources.callback(cache.close)
                 parse = make_native_parse_handler(storage, cache, settings)
             pages = []
             for done, row in enumerate(rows, 1):
@@ -285,9 +286,6 @@ class TenderExecution:
                 pages.append(TenderPageInput(row["document_id"], row["file_name"], row["page_no"],
                                              row["extracted_text"] or "", row["parse_status"]))
             return pages
-        finally:
-            if cache is not None:
-                cache.close()
 
     def _publish(self, result: ExtractionResult):
         tenant, project = self.tenant_id, self.job["project_id"]

@@ -612,7 +612,7 @@ def extract_and_evaluate_quotes(
         request = ModelRequest(
             tenant_id, STAGE3_QUOTE_EXTRACT_SYSTEM_PROMPT, "\n".join(map(wrap_bid_page, batch)),
             response_model=QuoteExtractOutput, purpose="stage3_quote_extract",
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=reasoning_effort, should_stop=should_stop,
         )
         response = None
         for attempt in range(2):

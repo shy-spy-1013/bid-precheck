@@ -12,6 +12,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -72,6 +73,7 @@ class ModelRequest:
     images_base64: tuple[tuple[str, bytes], ...] = field(default=(), repr=False)
     reasoning_effort: ReasoningEffort | None = None
     cache_key: str | None = None
+    should_stop: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -199,14 +201,18 @@ class ConcurrencyLimiter:
         self._tenants: Counter[str] = Counter()
 
     @contextmanager
-    def acquire(self, tenant_id: str | UUID) -> Iterator[None]:
+    def acquire(self, tenant_id: str | UUID, *, should_stop: Callable[[], bool] | None = None) -> Iterator[None]:
         key = str(tenant_id)
-        with self._condition:
-            self._condition.wait_for(
-                lambda: self._total < self._global_max and self._tenants[key] < self._tenant_max
-            )
-            self._total += 1
-            self._tenants[key] += 1
+        while True:
+            # 回调可能自行加锁，不能持有全局条件锁执行。
+            if should_stop is not None and should_stop():
+                raise CancelledError()
+            with self._condition:
+                if self._total < self._global_max and self._tenants[key] < self._tenant_max:
+                    self._total += 1
+                    self._tenants[key] += 1
+                    break
+                self._condition.wait(timeout=0.25 if should_stop is not None else None)
         try:
             yield
         finally:
@@ -258,6 +264,13 @@ def _reject_constant(_: str) -> None:
     raise ValueError("非法 JSON 数值")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON 数值超出范围")
+    return number
+
+
 def _schema_errors(model: type[BaseModel], exc: ValidationError) -> str:
     # loc 中的多余字段名、字典键以及自定义错误码都可能来自原文。
     fields = set()
@@ -269,8 +282,8 @@ def _schema_errors(model: type[BaseModel], exc: ValidationError) -> str:
                 return
             seen.add(annotation)
             fields.update(annotation.model_fields)
-            for field in annotation.model_fields.values():
-                visit(field.annotation)
+            for model_field in annotation.model_fields.values():
+                visit(model_field.annotation)
         else:
             for arg in get_args(annotation):
                 visit(arg)
@@ -288,6 +301,8 @@ def _schema_errors(model: type[BaseModel], exc: ValidationError) -> str:
 def _parse(request: ModelRequest, result: _Completion, span: tracing.Span) -> BaseModel | None:
     if result.finish_reason == "length":
         raise ModelOutputError("模型输出达到长度上限")
+    if result.finish_reason in ("content_filter", "tool_calls", "function_call"):
+        raise ModelOutputError("模型未返回完整文本结果")
     if not isinstance(result.content, str):
         raise ModelOutputError("模型没有返回文本")
     if not request.json_mode and request.response_model is None:
@@ -300,7 +315,7 @@ def _parse(request: ModelRequest, result: _Completion, span: tracing.Span) -> Ba
             content = body
     try:
         # 拒绝 Python 默认接受的 NaN / Infinity。结构化输出保留 Pydantic 的 JSON 类型语义。
-        json.loads(content, parse_constant=_reject_constant)
+        json.loads(content, parse_constant=_reject_constant, parse_float=_finite_float)
         if request.response_model is not None:
             return request.response_model.model_validate_json(content)
         return None
@@ -373,14 +388,21 @@ class _GuardedClient:
         retries = 0
         while True:
             try:
-                with self._limiter.acquire(request.tenant_id):
+                with self._limiter.acquire(request.tenant_id, should_stop=request.should_stop):
                     result = self._send(request)
                 break
             except ModelTransientError:
                 if retries >= self._settings.llm_max_retries:
                     raise
             # 退避期间让出两种额度。
-            self._sleep(2**retries)
+            delay = 2**retries
+            if request.should_stop is None:
+                self._sleep(delay)
+            else:
+                for _ in range(delay * 4):
+                    if request.should_stop():
+                        raise CancelledError()
+                    self._sleep(0.25)
             retries += 1
             span.set(retries=retries)
 
@@ -458,7 +480,10 @@ class OpenAICompatibleModelClient(_GuardedClient):
                 **options,
             )
             reply = raw.parse()
-            choice = reply.choices[0]
+            # 消息缺失时仍先提取上游用量，统一交给输出校验处理。
+            choices = getattr(reply, "choices", None)
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            message = getattr(choice, "message", None)
             # SDK 可能把布尔或数字字符串转成整数，必须以原始 JSON 为准。
             raw_usage = raw.http_response.json().get("usage")
             counts = raw_usage if isinstance(raw_usage, dict) else {}
@@ -470,7 +495,8 @@ class OpenAICompatibleModelClient(_GuardedClient):
                 return value if type(value) is int and value >= 0 else None
 
             return _Completion(
-                choice.message.content, reply.model or self._settings.llm_model, choice.finish_reason,
+                getattr(message, "content", None), getattr(reply, "model", None) or self._settings.llm_model,
+                getattr(choice, "finish_reason", None),
                 count(counts, "prompt_tokens"), count(counts, "completion_tokens"), count(counts, "total_tokens"),
                 reasoning_tokens=count(outputs, "reasoning_tokens", 0),
                 cached_tokens=count(inputs, "cached_tokens", 0),
@@ -560,12 +586,15 @@ class OpenAICompatibleEmbeddingClient:
     def close(self) -> None:
         self._client.close()
 
-    def embed(self, texts: list[str], *, tenant_id: str | UUID) -> list[list[float]]:
+    def embed(self, texts: list[str], *, tenant_id: str | UUID,
+              should_stop: Callable[[], bool] | None = None) -> list[list[float]]:
         result = []
         for start in range(0, len(texts), 10):
             batch = [redact_pii(t)[0] for t in texts[start:start + 10]]
-            with self._limiter.acquire(tenant_id):
+            with self._limiter.acquire(tenant_id, should_stop=should_stop):
                 data = self._send(batch)
+            if should_stop is not None and should_stop():
+                raise CancelledError()
             try:
                 rows = sorted(data, key=lambda r: r.index)
                 if [r.index for r in rows] != list(range(len(batch))):
@@ -601,6 +630,16 @@ class OpenAICompatibleEmbeddingClient:
         except Exception:
             error = ModelPermanentError("向量请求失败")
         raise error
+
+
+def embed_texts(client: EmbeddingClient, texts: list[str], *, tenant_id: str | UUID,
+                should_stop: Callable[[], bool] | None = None) -> list[list[float]]:
+    # 仅内置远程客户端在方法内部排队、分批。保留外部适配器原有的调用约定。
+    if isinstance(client, OpenAICompatibleEmbeddingClient):
+        return client.embed(texts, tenant_id=tenant_id, should_stop=should_stop)
+    if should_stop is not None and should_stop():
+        raise CancelledError()
+    return client.embed(texts, tenant_id=tenant_id)
 
 
 class FakeEmbeddingClient:

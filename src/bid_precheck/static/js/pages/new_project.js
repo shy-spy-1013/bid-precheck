@@ -1,4 +1,4 @@
-import { createBatch, createProject } from "../api.js";
+import { ApiError, createBatch, createProject, listBatches } from "../api.js";
 import { DRILL_NOTICE, fileIcon, esc, mountPdfUploader, toast } from "../ui.js";
 
 function toBeijingIso(localValue) {
@@ -6,6 +6,12 @@ function toBeijingIso(localValue) {
   if (!v) return null;
   return v.length === 16 ? `${v}:00+08:00` : `${v}+08:00`;
 }
+
+function projectMayExist(err) {
+  return err instanceof ApiError && (err.status >= 500 || err.status < 300 || err.status === 408);
+}
+
+const checkProjects = '没收到新建项目的确认，请先<a href="#/projects">回到我的投标项目核对</a>，避免重复新建。';
 
 export async function renderNewProjectPage(root) {
   let createdProjectId = null;
@@ -62,6 +68,7 @@ export async function renderNewProjectPage(root) {
       </div>
       <div class="form-row">
         <label class="lbl">招标文件（可一次上传多个 PDF：招标正文、附件等）</label>
+        <div id="npVerify" class="warn-box" role="alert" hidden></div>
         <div id="tenderUploader"></div>
       </div>
     </div>
@@ -70,27 +77,61 @@ export async function renderNewProjectPage(root) {
   const nameInput = root.querySelector("#npName");
   const deadlineInput = root.querySelector("#npDeadline");
   const uploaderHost = root.querySelector("#tenderUploader");
+  const verify = root.querySelector("#npVerify");
+
+  function requireProjectCheck() {
+    verify.innerHTML = createdProjectId
+      ? `请先<a href="#/projects/${encodeURIComponent(createdProjectId)}">回到项目核对文件</a>，确认招标文件的上传情况。`
+      : checkProjects;
+    verify.hidden = false;
+    uploaderHost.hidden = true;
+    throw new Error("请先核对项目和文件清单");
+  }
 
   mountPdfUploader(uploaderHost, {
+    canRetryBatch: true,
     hint: "只接受无打开密码的 PDF，单文件上限 500 MB；开始上传第一份文件时自动创建项目。",
     sealLabel: "确认并封存招标文件",
     cancelButtonHtml: `<button type="button" id="btnCancelNew">取消</button>`,
     ensureBatch: async () => {
+      if (!verify.hidden) requireProjectCheck();
       if (createdBatchId) return { projectId: createdProjectId, batchId: createdBatchId };
       const name = nameInput.value.trim();
       if (!name) {
         nameInput.focus();
         throw new Error("请先填写项目名称再上传招标文件");
       }
-      const proj = await createProject({
-        name,
-        is_drill: false,
-        bid_deadline: toBeijingIso(deadlineInput.value),
-      });
-      createdProjectId = proj.id;
-      nameInput.disabled = true;
-      deadlineInput.disabled = true;
-      const batch = await createBatch(proj.id, { batch_type: "tender_init" });
+      if (!createdProjectId) {
+        try {
+          const proj = await createProject({
+            name,
+            is_drill: false,
+            bid_deadline: toBeijingIso(deadlineInput.value),
+          });
+          createdProjectId = proj.id;
+        } catch (err) {
+          if (projectMayExist(err)) requireProjectCheck();
+          throw err;
+        }
+        nameInput.disabled = true;
+        deadlineInput.disabled = true;
+      } else {
+        // 上次创建上传记录时可能仅丢失回执。只续传空记录，已有文件须重新展示再确认。
+        const batches = await listBatches(createdProjectId);
+        if (!Array.isArray(batches) || batches.some(b => !b?.batch_type)) requireProjectCheck();
+        const active = batches.filter(b => b.batch_type === "tender_init" && b.status !== "aborted");
+        if (active.length > 1) requireProjectCheck();
+        const [existing] = active;
+        if (existing) {
+          if (existing.status !== "uploading" || typeof existing.id !== "string" || !existing.id.trim()
+              || !Array.isArray(existing.documents) || existing.documents.length !== 0) {
+            requireProjectCheck();
+          }
+          createdBatchId = existing.id;
+          return { projectId: createdProjectId, batchId: createdBatchId };
+        }
+      }
+      const batch = await createBatch(createdProjectId, { batch_type: "tender_init" });
       createdBatchId = batch.id;
       return { projectId: createdProjectId, batchId: createdBatchId };
     },
@@ -125,6 +166,7 @@ export async function renderNewDrillPage(root) {
       <div class="warn-box">
         ${DRILL_NOTICE}。演练不计入正式操作记录，无需上传招标文件。
       </div>
+      <div id="ndVerify" class="warn-box" role="alert" hidden></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
         <button type="button" id="btnCancelDrill">取消</button>
         <button type="button" class="primary" id="btnCreateDrill" disabled>创建演练项目</button>
@@ -134,24 +176,30 @@ export async function renderNewDrillPage(root) {
 
   const input = root.querySelector("#ndName");
   const submitBtn = root.querySelector("#btnCreateDrill");
+  const verify = root.querySelector("#ndVerify");
   input.addEventListener("input", () => {
-    submitBtn.disabled = !input.value.trim();
+    submitBtn.disabled = input.disabled || !input.value.trim();
   });
   root.querySelector("#btnCancelDrill")?.addEventListener("click", () => {
     location.hash = "#/projects";
   });
   submitBtn.addEventListener("click", async () => {
     const name = input.value.trim();
-    if (!name) return;
-    submitBtn.disabled = true;
+    if (!name || submitBtn.disabled) return;
+    input.disabled = submitBtn.disabled = true;
     try {
       const proj = await createProject({ name, is_drill: true });
       toast("演练项目已创建");
       location.hash = `#/projects/${proj.id}`;
     } catch (err) {
       if (err.name === "AbortError") return;
+      if (projectMayExist(err)) {
+        verify.innerHTML = checkProjects;
+        verify.hidden = false;
+        return;
+      }
       toast(err.detail || err.message || "创建失败");
-      submitBtn.disabled = false;
+      input.disabled = submitBtn.disabled = false;
     }
   });
 }

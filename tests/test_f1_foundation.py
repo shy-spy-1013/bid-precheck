@@ -92,16 +92,27 @@ def test_企业停用后已有身份也返回401(client, data, superuser):
 
 # ---------- 项目权限（应用层） ----------
 
-def test_项目列表只列自己是成员的项目(client, data):
+def test_项目列表只列自己是成员的项目(client, data, superuser):
     ids = data["ids"]
-    login(client, "a_tech")
-    assert [p["id"] for p in client.get("/api/projects").json()] == [ids["pa1"]]
-
-    login(client, "a_biz")
-    rows = client.get("/api/projects").json()
-    # 有截标时间的排前面，没填的排最后
-    assert [p["id"] for p in rows] == [ids["pa1"], ids["pa2"]]
-    assert [p["my_role"] for p in rows] == ["commercial", "admin"]
+    # 其他用例可在同一临时库内新建项目。校验所有成员关系，不能只过滤出预置项目。
+    for key, user_id in (("a_tech", ids["ua_tech"]), ("a_biz", ids["ua_biz"])):
+        expected = superuser.execute(
+            "SELECT project_id, role FROM app.project_members WHERE tenant_id=%s AND user_id=%s",
+            (ids["ta"], user_id),
+        ).fetchall()
+        login(client, key)
+        response = client.get("/api/projects")
+        assert response.status_code == 200
+        rows = response.json()
+        assert sorted((p["id"], p["my_role"]) for p in rows) == sorted(
+            (str(p["project_id"]), p["role"]) for p in expected
+        )
+        assert [p["bid_deadline"] is None for p in rows] == sorted(p["bid_deadline"] is None for p in rows)
+        seeded = [(p["id"], p["my_role"]) for p in rows if p["id"] in (ids["pa1"], ids["pa2"], ids["pb1"])]
+        if key == "a_tech":
+            assert seeded == [(ids["pa1"], "tech")]
+        else:
+            assert seeded == [(ids["pa1"], "commercial"), (ids["pa2"], "admin")]
 
 
 def test_同公司但不是成员的项目404(client, data):

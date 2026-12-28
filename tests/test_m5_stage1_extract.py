@@ -17,7 +17,6 @@ from pydantic import ValidationError
 from pypdf import PdfWriter
 
 from bid_precheck.config import Settings
-from bid_precheck.db import Database
 from bid_precheck.llm_client import FakeModelClient, ModelOutputError, ModelTransientError
 from bid_precheck.stage1_extractor import (
     REMINDER, ExtractionStopped, TenderPageInput, build_segments, compute_content_hash,
@@ -34,7 +33,7 @@ from bid_precheck.stage3_reviewer import review_single_checkpoint
 from bid_precheck.tender_sections import PageSection, _authority, infer_page_sections
 from bid_precheck.worker import ReviewWorker
 
-from .conftest import _env, login
+from .conftest import login
 from .test_f3_worker import _create_sealed_batch, _new_project, _seed_checkpoint_set
 from .test_f4_pdf_parser import _make_text_page
 
@@ -989,19 +988,6 @@ def test_真实文字层到目录离线回归(tmp_path):
     result, _ = extract([page(1, text)], output())
     assert len(result.checkpoints) == 1 and len(result.lot_limits) == 1
     assert "技术方案" in render_outline_markdown(path.name, result.outline_json)
-
-
-@pytest.fixture
-def stage_db(dev_settings, superuser, data):
-    settings = Settings(app_worker_password=_env()["APP_WORKER_PASSWORD"])
-    db = Database(settings.worker_conninfo(), min_size=1, max_size=2, name="stage1-test")
-    db.open()
-    try:
-        yield db
-    finally:
-        db.close()
-        # 仅清理隔离库里本夹具企业的拆解任务，其他对象由 data 和 isolated_services 清理。
-        superuser.execute("DELETE FROM app.tender_jobs WHERE tenant_id=%s", (data["ids"]["ta"],))
 
 
 def upload(client):

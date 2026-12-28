@@ -20,14 +20,13 @@ from bid_precheck.db import Database
 from bid_precheck.pdf_cache import PdfDiskCache, _MARKER
 from bid_precheck.pdf_parser import (
     NativeParseOptions,
-    _LineBox,
     make_native_parse_handler,
     parse_pdf_page,
 )
 from bid_precheck.storage import ObjectNotFoundError, ObjectStorage
 from bid_precheck.worker import JobHandlers, PageFastFail, ReviewWorker, run_worker_pool
 
-from .conftest import _env, login
+from .conftest import login
 
 SEED_CORPUS_DIR = Path(os.getenv(
     "BID_DEV_CORPUS_DIR", Path(__file__).resolve().parents[1] / "data/dev_corpus"
@@ -654,7 +653,6 @@ def test_pdf_disk_cache_single_flight_and_eviction(tmp_path: Path):
             nonlocal downloads
             with mu:
                 downloads += 1
-            time.sleep(0.05)
             dest.write_bytes(payloads[key])
 
     now_val = [100.0]
@@ -678,7 +676,7 @@ def test_pdf_disk_cache_single_flight_and_eviction(tmp_path: Path):
     barrier = threading.Barrier(4)
 
     def grab():
-        barrier.wait()
+        barrier.wait(timeout=5)
         with cache.acquire(t_id, d1, s1, "k1") as p:
             results.append(p.read_bytes())
 
@@ -686,7 +684,8 @@ def test_pdf_disk_cache_single_flight_and_eviction(tmp_path: Path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=10)
+        assert not t.is_alive()
 
     assert downloads == 1
     assert results == [payloads["k1"]] * 4
@@ -711,7 +710,20 @@ def test_pdf_disk_cache_single_flight_and_eviction(tmp_path: Path):
     assert not cache_dir.exists()
 
 
-def test_pdf_disk_cache_download_error_wakes_waiters_cleanly(tmp_path: Path):
+def test_pdf_disk_cache_download_error_wakes_waiters_cleanly(tmp_path: Path, monkeypatch):
+    from bid_precheck import pdf_cache
+
+    # 首次下载失败前确认另一个线程已经取到同一下载状态，避免依赖调度速度。
+    waiting = threading.Event()
+
+    class WaitEvent(threading.Event):
+        def wait(self, timeout=5):
+            waiting.set()
+            return super().wait(timeout)
+
+    state = pdf_cache._InflightState
+    monkeypatch.setattr(pdf_cache, "_InflightState", lambda **kw: state(event=WaitEvent(), **kw))
+
     attempts = 0
     mu = threading.Lock()
 
@@ -721,8 +733,8 @@ def test_pdf_disk_cache_download_error_wakes_waiters_cleanly(tmp_path: Path):
             with mu:
                 attempts += 1
                 cur = attempts
-            time.sleep(0.04)
             if cur == 1:
+                assert waiting.wait(5)
                 raise ObjectNotFoundError(key)
             dest.write_bytes(b"ok")
 
@@ -734,7 +746,7 @@ def test_pdf_disk_cache_download_error_wakes_waiters_cleanly(tmp_path: Path):
     barrier = threading.Barrier(2)
 
     def fail_grab():
-        barrier.wait()
+        barrier.wait(timeout=5)
         try:
             with cache.acquire(t_id, d_id, sha, "missing"):
                 pass
@@ -745,7 +757,8 @@ def test_pdf_disk_cache_download_error_wakes_waiters_cleanly(tmp_path: Path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=10)
+        assert not t.is_alive()
 
     assert attempts == 1
     assert len(errors) == 2
@@ -758,6 +771,7 @@ def test_pdf_disk_cache_download_error_wakes_waiters_cleanly(tmp_path: Path):
 
 
 def test_pdf_disk_cache_sweeps_sigkilled_orphan_and_preserves_live_worker(tmp_path: Path):
+    import select
     import subprocess
     import sys
 
@@ -791,18 +805,16 @@ time.sleep(60)
         env=env,
     )
     try:
-        line = proc.stdout.readline().strip() if proc.stdout else ""
-        assert line == "READY", proc.stderr.read() if proc.stderr else ""
+        assert select.select([proc.stdout], [], [], 10)[0], "缓存子进程未就绪"
+        assert proc.stdout.readline().strip() == "READY"
         orphan_dir = Path(orphan_marker.read_text(encoding="utf-8"))
         assert orphan_dir.exists()
         assert list(orphan_dir.glob("*.pdf"))
         # 模拟 SIGKILL（kill -9）：atexit/finally 都不会执行，文件必然残留
-        proc.kill()
-        proc.wait(timeout=5)
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=5)
+        proc.communicate(timeout=5)
 
     assert orphan_dir.exists()
 
@@ -1118,10 +1130,10 @@ def test_worker_module_cli_entrypoint_no_double_import(client: TestClient, dev_s
     finally:
         proc.terminate()
         try:
-            proc.wait(timeout=5.0)
+            proc.communicate(timeout=5.0)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            proc.communicate(timeout=5.0)
 
     final = client.get(f"/api/review-runs/{run_id}").json()
     assert final["execution_receipt"]["zero_executed"] and final["execution_receipt"]["incomplete_check"]

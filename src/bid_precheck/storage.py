@@ -39,7 +39,18 @@ class ObjectStorage:
         self.client = boto3.client("s3", endpoint_url=settings.s3_endpoint_url(), **options)
         # SigV4 会签入 Host（含端口），必须直接用浏览器访问的地址签名。
         public = (settings.s3_public_endpoint or "").strip()
-        self.presign_client = boto3.client("s3", endpoint_url=public, **options) if public else self.client
+        try:
+            self.presign_client = boto3.client("s3", endpoint_url=public, **options) if public else self.client
+        except BaseException:
+            self.client.close()
+            raise
+
+    def close(self) -> None:
+        try:
+            if self.presign_client is not self.client:
+                self.presign_client.close()
+        finally:
+            self.client.close()
 
     def put_file(self, key: str, path: Path) -> None:
         # upload_file 对大文件自动分片上传

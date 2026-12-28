@@ -1,4 +1,5 @@
 // 原生模块的异步回归，不依赖浏览器或 npm 包。真机交互仍交独立验收。
+import "./frontend_api_boundaries.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
@@ -196,10 +197,11 @@ test("上传一成一败，拒绝确认不封存，明确确认后才封存", as
       this.onloadend();
     }
   };
-  globalThis.fetch = async url => {
+  globalThis.fetch = async (url, opts) => {
     assert.equal(url, "/api/batches/b/seal");
+    assert.deepEqual(JSON.parse(opts.body), { expected_document_ids: ["doc"] });
     sealed++;
-    return response({});
+    return response({ id: "b", status: "sealed" });
   };
   mountPdfUploader(container, { batchId: "b" });
   drop.events.drop({ preventDefault() {}, dataTransfer: { files: [{ name: "ok.pdf" }, { name: "bad.pdf" }] } });
@@ -761,6 +763,7 @@ test("变更号和发文日期逐项校验，多文件封存后仅创建一次�
   globalThis.fetch = async (url, opts) => {
     if (opts.method === "GET") return url.endsWith("/batches") ? response([]) : read(url);
     calls.push([url, opts.body && JSON.parse(opts.body)]);
+    if (url.endsWith("/seal")) return response({ id: "b", status: "sealed" });
     return response(url.endsWith("/batches") ? { id: "b" } : { id: "j", status: "queued" });
   };
   await renderAddendumPage(root, "a", {}, signal);
@@ -783,7 +786,8 @@ test("变更号和发文日期逐项校验，多文件封存后仅创建一次�
   assert.deepEqual(calls, [
     ["/api/projects/a/batches", { batch_type: "addendum", addendum_seq: 1, official_issued_date: "2027-02-28" }],
     ["PUT", "/api/batches/b/documents"], ["PUT", "/api/batches/b/documents"],
-    ["/api/batches/b/seal", undefined], ["/api/projects/a/addendum-proposals", { batch_id: "b" }],
+    ["/api/batches/b/seal", { expected_document_ids: ["a.pdf", "b.pdf"] }],
+    ["/api/projects/a/addendum-proposals", { batch_id: "b" }],
   ]);
   assert.match(root.querySelector("#changeProgress").innerHTML, /排队中/);
 });

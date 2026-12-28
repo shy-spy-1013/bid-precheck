@@ -21,7 +21,7 @@ from bid_precheck.worker import QuoteItemDraft, ReviewWorker
 from .conftest import login
 from .test_f3_worker import _new_project
 from .test_m5_stage1_extract import (
-    DEADLINE, DOC, TEXT, assert_revised_review, fake, output, page, pdf_bytes, queue, ref, stage_db, unit_entry, upload,
+    DEADLINE, DOC, TEXT, assert_revised_review, fake, output, page, pdf_bytes, queue, ref, unit_entry, upload,
 )
 
 LID = str(uuid4())

@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import uuid
+from contextlib import ExitStack, closing
 from urllib.parse import urlsplit
 
 import psycopg
@@ -17,6 +18,7 @@ from psycopg.rows import dict_row
 
 from bid_precheck.app import create_app
 from bid_precheck.config import REPO_ROOT, Settings
+from bid_precheck.db import Database
 from bid_precheck.devtools.seed import seed, unseed
 from bid_precheck.storage import ObjectStorage
 
@@ -47,11 +49,11 @@ def isolated_services(tmp_path_factory):
     if not re.fullmatch(r"bid_test_[0-9a-f]{32}", db):
         pytest.fail("无法确认临时库名称，停止测试")
     try:
-        with pytest.MonkeyPatch.context() as env:
+        with pytest.MonkeyPatch.context() as env, ExitStack() as resources:
             env.setenv("DB_NAME", db)
             env.setenv("PDF_CACHE_DIR", str(tmp_path_factory.mktemp("worker-cache")))
             env.setenv("S3_BUCKET", db.replace("_", "-"))
-            s3 = ObjectStorage(Settings())
+            s3 = resources.enter_context(closing(ObjectStorage(Settings())))
             if s3.bucket != db.replace("_", "-"):
                 pytest.fail("无法确认临时桶名称，停止测试")
             s3.client.create_bucket(Bucket=s3.bucket)
@@ -116,11 +118,11 @@ def data(superuser, tmp_path_factory):
     yield d
     unseed(superuser, d)
     # 对象存储里这两家测试企业的文件也删掉
-    s3 = ObjectStorage(Settings())
-    for t in (ta, tb):
-        for page in s3.client.get_paginator("list_objects_v2").paginate(Bucket=s3.bucket, Prefix=f"tenants/{t}/"):
-            for o in page.get("Contents", []):
-                s3.client.delete_object(Bucket=s3.bucket, Key=o["Key"])
+    with closing(ObjectStorage(Settings())) as s3:
+        for t in (ta, tb):
+            for page in s3.client.get_paginator("list_objects_v2").paginate(Bucket=s3.bucket, Prefix=f"tenants/{t}/"):
+                for o in page.get("Contents", []):
+                    s3.client.delete_object(Bucket=s3.bucket, Key=o["Key"])
 
 
 @pytest.fixture(scope="session")
@@ -137,3 +139,32 @@ def client(dev_settings):
 def login(client: TestClient, key: str) -> None:
     r = client.post("/api/dev/switch", json={"key": key})
     assert r.status_code == 200, r.text
+
+
+@pytest.fixture
+def worker_db(dev_settings):
+    s = Settings(
+        app_env="dev",
+        dev_identity_switch=True,
+        dev_identities_file=dev_settings.dev_identities_file,
+        app_worker_password=_env()["APP_WORKER_PASSWORD"],
+    )
+    db = Database(s.worker_conninfo(), min_size=1, max_size=6, name="test-worker")
+    db.open()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def stage_db(dev_settings, superuser, data):
+    settings = Settings(app_worker_password=_env()["APP_WORKER_PASSWORD"])
+    db = Database(settings.worker_conninfo(), min_size=1, max_size=2, name="stage1-test")
+    db.open()
+    try:
+        yield db
+    finally:
+        db.close()
+        # 仅清理隔离库里本夹具企业的拆解任务，其他对象由 data 和 isolated_services 清理。
+        superuser.execute("DELETE FROM app.tender_jobs WHERE tenant_id=%s", (data["ids"]["ta"],))

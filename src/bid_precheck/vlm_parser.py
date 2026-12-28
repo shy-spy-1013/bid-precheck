@@ -45,7 +45,7 @@ def compute_vlm_page_sha256(
 def parse_page_with_vlm(
     pdf_path: Path, page_no: int, *, tenant_id: str | UUID, vlm_client: ModelClient,
     dpi: int = 150, header_crop_ratio: float = 0.09, footer_crop_ratio: float = 0.09,
-    reasoning_effort: str | None = None,
+    reasoning_effort: str | None = None, should_stop=None,
 ) -> ParsedPageResult:
     image = render_pdf_page_rgb(pdf_path, page_no, dpi=dpi)
     png = io.BytesIO()
@@ -55,7 +55,7 @@ def parse_page_with_vlm(
             tenant_id, STAGE3_VLM_PAGE_SYSTEM_PROMPT, "请读取这一页并按要求输出 JSON。",
             images_base64=(("image/png", png.getvalue()),),
             response_model=VlmPageOutput, purpose="stage3_vlm_page",
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=reasoning_effort, should_stop=should_stop,
         ))
     except (ModelOutputError, ModelPermanentError) as exc:
         raise PageFastFail(GENERIC, parse_route="vlm", cost_cny=getattr(exc, "cost_cny", 0)) from None

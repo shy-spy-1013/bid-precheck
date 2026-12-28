@@ -19,7 +19,7 @@ import socket
 import threading
 from collections import OrderedDict
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Callable, Literal, Protocol
@@ -31,7 +31,8 @@ from psycopg.types.json import Jsonb
 from .config import Settings
 from .db import Database
 from .llm_client import (
-    ModelClient, ModelError, ModelOutputError, OpenAICompatibleEmbeddingClient, OpenAICompatibleModelClient,
+    ModelClient, ModelConfigError, ModelError, ModelOutputError, ModelPermanentError,
+    OpenAICompatibleEmbeddingClient, OpenAICompatibleModelClient, embed_texts,
 )
 from .page_errors import public_page_error
 from .tracing import log_sanitized_error, setup_trace_logging, span
@@ -227,7 +228,7 @@ class ReviewWorker:
             worker_id = default_worker_id()
         if not (10 <= lease_seconds <= 3600):
             raise ValueError(f"worker_lease_seconds 必须在 10 到 3600 之间，实际为 {lease_seconds}")
-        if heartbeat_seconds <= 0 or heartbeat_seconds >= lease_seconds / 2:
+        if not 0 < heartbeat_seconds < lease_seconds / 2:
             raise ValueError("worker_heartbeat_seconds 必须大于 0 且小于租约时长的一半")
         if not (0.0 <= retry_base_delay <= retry_max_delay <= 3600.0):
             raise ValueError("retry_base_delay / retry_max_delay 必须满足 0 <= base <= max <= 3600")
@@ -314,8 +315,13 @@ class ReviewWorker:
         error = None
         try:
             settings = self.settings or Settings()
-            receipt = purge_project_physical(settings, self.storage or ObjectStorage(settings),
-                                             tenant, job["project_id"], worker_db=self.db, cache=self.cache)
+            with ExitStack() as resources:
+                storage = self.storage
+                if storage is None:
+                    storage = ObjectStorage(settings)
+                    resources.callback(storage.close)
+                receipt = purge_project_physical(settings, storage, tenant, job["project_id"],
+                                                 worker_db=self.db, cache=self.cache)
             if not receipt["verified_zero_residuals"]:
                 error = "清理复查仍有残留"
         except Exception as exc:
@@ -442,17 +448,26 @@ class ReviewWorker:
 
             self._finalize_job_tx(ctx, result, failure, root_span)
 
-    def _prepare_job_tx(self, tenant_id: UUID, job_id: UUID, root_span) -> JobContext | None:
-        with self.db.tenant_tx(tenant_id) as conn:
-            job = conn.execute(
-                """
-                SELECT id, run_id, job_type, target_id, status, attempt_count, max_attempts, worker_id
+    @staticmethod
+    def _lock_live_job(conn: Connection, tenant_id: UUID, job_id: UUID) -> dict | None:
+        # 等锁过程中也会过期。先锁行，再取数据库实时时间，不能使用事务开始时的 now()。
+        return conn.execute(
+            """
+            WITH locked AS MATERIALIZED (
+                SELECT id, run_id, job_type, target_id, status, attempt_count, max_attempts,
+                       worker_id, lease_expires_at
                   FROM app.review_jobs
                  WHERE tenant_id = %s AND id = %s
                    FOR UPDATE
-                """,
-                (tenant_id, job_id),
-            ).fetchone()
+            )
+            SELECT * FROM locked WHERE lease_expires_at > clock_timestamp()
+            """,
+            (tenant_id, job_id),
+        ).fetchone()
+
+    def _prepare_job_tx(self, tenant_id: UUID, job_id: UUID, root_span) -> JobContext | None:
+        with self.db.tenant_tx(tenant_id) as conn:
+            job = self._lock_live_job(conn, tenant_id, job_id)
             if job is None or job["status"] != "leased" or job["worker_id"] != self.worker_id:
                 root_span.set(lease_lost=True)
                 return None
@@ -607,14 +622,21 @@ class ReviewWorker:
                 with self.db.tenant_tx(ctx.tenant_id) as conn:
                     renewed = conn.execute(
                         """
-                        UPDATE app.review_jobs
-                           SET heartbeat_at = now(),
-                               lease_expires_at = now() + make_interval(secs => %s)
-                         WHERE tenant_id = %s AND id = %s
-                           AND status = 'leased' AND worker_id = %s AND attempt_count = %s
-                        RETURNING id
+                        WITH owned AS MATERIALIZED (
+                            SELECT tenant_id, id, lease_expires_at FROM app.review_jobs
+                             WHERE tenant_id = %s AND id = %s
+                               AND status = 'leased' AND worker_id = %s AND attempt_count = %s
+                               FOR UPDATE
+                        )
+                        UPDATE app.review_jobs j
+                           SET heartbeat_at = clock_timestamp(),
+                               lease_expires_at = clock_timestamp() + make_interval(secs => %s)
+                          FROM owned
+                         WHERE j.tenant_id = owned.tenant_id AND j.id = owned.id
+                           AND owned.lease_expires_at > clock_timestamp()
+                        RETURNING j.id
                         """,
-                        (self.lease_seconds, ctx.tenant_id, ctx.job_id, self.worker_id, ctx.attempt_count),
+                        (ctx.tenant_id, ctx.job_id, self.worker_id, ctx.attempt_count, self.lease_seconds),
                     ).fetchone()
                     if renewed is None:
                         ctx.lease_lost_event.set()
@@ -657,15 +679,7 @@ class ReviewWorker:
         self, conn: Connection, tenant_id: UUID, job_id: UUID, expected_attempt: int | None, root_span,
         *, cost_cny: Decimal = Decimal(0),
     ) -> tuple[dict, dict] | None:
-        job = conn.execute(
-            """
-            SELECT id, run_id, job_type, target_id, status, worker_id, attempt_count, max_attempts
-              FROM app.review_jobs
-             WHERE tenant_id = %s AND id = %s
-               FOR UPDATE
-            """,
-            (tenant_id, job_id),
-        ).fetchone()
+        job = self._lock_live_job(conn, tenant_id, job_id)
         if (
             job is None
             or job["status"] != "leased"
@@ -823,7 +837,8 @@ class ReviewWorker:
             else:
                 err_msg = f"任务执行异常（{type(failure).__name__}）"
 
-            if not isinstance(failure, JobPermanentError) and job["attempt_count"] < job["max_attempts"]:
+            permanent = isinstance(failure, (JobPermanentError, ModelPermanentError, ModelConfigError))
+            if not permanent and job["attempt_count"] < job["max_attempts"]:
                 if job["job_type"] == "parse_page":
                     conn.execute(
                         "UPDATE app.document_pages SET parse_status = 'pending' "
@@ -1320,7 +1335,8 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
 
     def prepare_chunks(ctx, text, client):
         try:
-            return prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text, embedding_client=client)
+            return prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text,
+                                       embedding_client=client, should_stop=ctx.should_stop)
         except ModelError as exc:
             logger.warning("页面向量不可用，仅准备文字切片（%s）", type(exc).__name__)
             return prepare_page_chunks(tenant_id=ctx.tenant_id, extracted_text=text)
@@ -1382,7 +1398,7 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
             check_stop(ctx)
             batch = summaries[start:start + 10]
             try:
-                result = embedding_client.embed(batch, tenant_id=ctx.tenant_id)
+                result = embed_texts(embedding_client, batch, tenant_id=ctx.tenant_id, should_stop=ctx.should_stop)
                 vectors.update(zip(batch, result, strict=True))
             except CancelledError:
                 raise
@@ -1496,12 +1512,15 @@ def make_stage3_handlers(db, storage, cache, settings, *, model_client, vlm_clie
                     with db.tenant_tx(ctx.tenant_id) as conn:
                         # 延后补片不经过任务最终写回，单独锁定并核对当前租约。
                         lease = conn.execute(
-                            """SELECT 1 FROM app.review_jobs j
+                            """WITH locked AS MATERIALIZED (
+                                  SELECT j.lease_expires_at FROM app.review_jobs j
                                  JOIN app.review_runs r ON r.tenant_id=j.tenant_id AND r.id=j.run_id
                                 WHERE j.tenant_id=%s AND j.run_id=%s AND j.id=%s
                                   AND j.status='leased' AND j.attempt_count=%s
                                   AND r.status='running' AND r.cancel_requested_at IS NULL
-                                FOR UPDATE OF j""",
+                                FOR UPDATE OF j
+                               )
+                               SELECT 1 FROM locked WHERE lease_expires_at > clock_timestamp()""",
                             (ctx.tenant_id, ctx.run_id, ctx.job_id, ctx.attempt_count),
                         ).fetchone()
                         if not lease:
@@ -1744,41 +1763,45 @@ def run_worker_pool(
         raise ValueError(f"worker_concurrency 必须 >= 1，实际为 {settings.worker_concurrency}")
 
     stop_event = stop_event or threading.Event()
-    cache = None
-    storage = None
-    configured = bool((settings.llm_api_key or "").strip())
-    if handlers is None:
-        if not configured and settings.app_env == "prod" and not settings.worker_parse_only:
-            from .app import UnsafeConfigError
+    with ExitStack() as resources:
+        cache = None
+        storage = None
+        configured = bool((settings.llm_api_key or "").strip())
+        if handlers is None:
+            if not configured and settings.app_env == "prod" and not settings.worker_parse_only:
+                from .app import UnsafeConfigError
 
-            raise UnsafeConfigError("系统尚未配置合规核查模型，请联系管理员")
-        from .pdf_cache import PdfDiskCache
-        from .pdf_parser import make_native_parse_handler
-        from .storage import ObjectStorage
+                raise UnsafeConfigError("系统尚未配置合规核查模型，请联系管理员")
+            from .pdf_cache import PdfDiskCache
+            from .pdf_parser import make_native_parse_handler
+            from .storage import ObjectStorage
 
-        storage = ObjectStorage(settings)
-        cache = PdfDiskCache(
-            storage,
-            root_dir=settings.pdf_cache_dir,
-            max_bytes=settings.pdf_cache_max_bytes,
-            ttl_seconds=settings.pdf_cache_ttl_seconds,
+            storage = ObjectStorage(settings)
+            resources.callback(storage.close)
+            cache = PdfDiskCache(
+                storage,
+                root_dir=settings.pdf_cache_dir,
+                max_bytes=settings.pdf_cache_max_bytes,
+                ttl_seconds=settings.pdf_cache_ttl_seconds,
+            )
+            resources.callback(cache.close)
+            handlers = JobHandlers(
+                parse_page=make_native_parse_handler(storage, cache, settings),
+                check_checkpoint=unconfigured_check_checkpoint, check_quotes=unconfigured_check_quotes,
+            )
+
+        db = Database(
+            settings.worker_conninfo(),
+            settings.worker_pool_min,
+            max(settings.worker_pool_max, settings.worker_concurrency + 2),
+            name="bid-precheck-worker",
         )
-        handlers = JobHandlers(
-            parse_page=make_native_parse_handler(storage, cache, settings),
-            check_checkpoint=unconfigured_check_checkpoint, check_quotes=unconfigured_check_quotes,
-        )
-
-    db = Database(
-        settings.worker_conninfo(),
-        settings.worker_pool_min,
-        max(settings.worker_pool_max, settings.worker_concurrency + 2),
-        name="bid-precheck-worker",
-    )
-    model_client = vlm_client = embedding_client = None
-    db.open()
-    try:
+        model_client = vlm_client = embedding_client = None
+        resources.callback(db.close)
+        db.open()
         if configured and not settings.worker_parse_only:
             model_client = OpenAICompatibleModelClient(settings)
+            resources.callback(model_client.close)
             if cache is not None:  # 显式传入的处理器优先
                 config = settings.effective_vlm_config()
                 if config:
@@ -1786,8 +1809,10 @@ def run_worker_pool(
                     vlm_client = OpenAICompatibleModelClient(settings.model_copy(update={
                         "llm_base_url": base, "llm_api_key": key, "llm_model": model,
                     }))
+                    resources.callback(vlm_client.close)
                 if settings.stage3_vector_rrf_weight > 0 and (settings.embedding_api_key or "").strip():
                     embedding_client = OpenAICompatibleEmbeddingClient(settings)
+                    resources.callback(embedding_client.close)
                 handlers = make_stage3_handlers(
                     db, storage, cache, settings, model_client=model_client,
                     vlm_client=vlm_client, embedding_client=embedding_client,
@@ -1830,22 +1855,23 @@ def run_worker_pool(
             )
             for i, w in enumerate(workers)
         ]
-        for t in threads:
-            t.start()
-        while any(t.is_alive() for t in threads):
-            stop_event.wait(0.5)
-            for t in threads:
-                t.join(timeout=0.1)
+        started = []
+        try:
+            for thread in threads:
+                thread.start()
+                started.append(thread)
+            for thread in started:
+                while thread.is_alive():
+                    thread.join(timeout=0.5)
+        finally:
+            # 部分线程启动失败也要先停下已启动的线程，再释放共用连接池。
+            stop_event.set()
+            for thread in started:
+                if thread.is_alive():
+                    thread.join()
         if crashed:
             summary = ", ".join(f"{name}:{err}" for name, err in crashed)
             raise WorkerPoolError(f"后台 Worker 线程意外退出（{summary}）")
-    finally:
-        db.close()
-        for client in (model_client, vlm_client, embedding_client):
-            if client is not None:
-                client.close()
-        if cache is not None:
-            cache.close()
 
 
 def main() -> None:

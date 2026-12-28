@@ -1,7 +1,7 @@
 """应用入口。启动：uvicorn --factory bid_precheck.app:create_app（开发期用 scripts/run_dev.sh）。"""
 
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -44,11 +44,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        db.open()
-        try:
+        with closing(app.state.storage), closing(db):
+            db.open()
             yield
-        finally:
-            db.close()
 
     app = FastAPI(title="招标合规预审工作台", lifespan=lifespan)
     app.state.settings = settings

@@ -661,7 +661,7 @@ class _ReviewCalls:
             if request.purpose == "stage3_checkpoint_batch_recheck":
                 self.recheck_batch_calls += 1
             try:
-                response = self.client.call(request)
+                response = self.client.call(replace(request, should_stop=self.should_stop))
             except ModelOutputError as exc:
                 self.charge(exc.cost_cny)
                 _check_stop(self.should_stop)

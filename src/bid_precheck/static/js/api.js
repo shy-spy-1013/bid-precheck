@@ -17,12 +17,15 @@ export class ApiError extends Error {
   }
 }
 
+// 请求已发出而保存结果不明，封存前需要重新读取服务端的文件清单。
+export class UploadUnconfirmedError extends ApiError {}
+
 function extractErrorDetail(payload, status, traceId) {
   let msg = "";
   if (payload && typeof payload.detail === "string") {
     msg = payload.detail;
   } else if (payload && Array.isArray(payload.detail)) {
-    msg = payload.detail.map((item) => item.msg || "参数填写有误").join("；");
+    msg = payload.detail.map((item) => item?.msg || "参数填写有误").join("；");
   } else {
     msg = status >= 500 ? "系统出错，请稍后重试" : "操作未成功，请检查后重试";
   }
@@ -40,7 +43,7 @@ export function setSessionExpiredHandler(handler) {
   onSessionExpired = handler;
 }
 
-async function apiFetch(method, path, body, signal = currentPageSignal(), fileFormat = null) {
+async function apiFetch(method, path, body, signal = currentPageSignal(), { fileFormat, validate } = {}) {
   signal.throwIfAborted();
   const opts = {
     signal,
@@ -69,12 +72,12 @@ async function apiFetch(method, path, body, signal = currentPageSignal(), fileFo
   }
   const traceId = res.headers.get("X-Trace-Id");
   signal.throwIfAborted();
-  let payload = null;
+  let payload;
   if (text) {
     try {
       payload = JSON.parse(text);
     } catch {
-      payload = null;
+      payload = undefined;
     }
   }
   if (!res.ok) {
@@ -86,7 +89,10 @@ async function apiFetch(method, path, body, signal = currentPageSignal(), fileFo
     if (res.status === 409 && Array.isArray(payload?.conflicts)) error.conflicts = payload.conflicts;
     throw error;
   }
-  return payload;
+  if ((payload === undefined && res.status !== 204) || (validate && !validate(payload))) {
+    throw new ApiError(res.status, "未收到完整结果，请刷新页面核对后再操作", traceId);
+  }
+  return payload ?? null;
 }
 
 export function uploadDocument(batchId, file, onProgress) {
@@ -94,14 +100,31 @@ export function uploadDocument(batchId, file, onProgress) {
     const { signal } = pageRequests;
     const xhr = new XMLHttpRequest();
     const abort = () => xhr.abort();
-    signal.addEventListener("abort", abort, { once: true });
-    xhr.onloadend = () => signal.removeEventListener("abort", abort);
+    let idleTimer;
+    let finished = false;
+    function cleanup() {
+      finished = true;
+      clearTimeout(idleTimer);
+      signal.removeEventListener("abort", abort);
+    }
+    // 大文件按最后一次传输进度计时。断线时服务端可能已保存，不自动重传。
+    function watchProgress() {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        cleanup();
+        reject(new UploadUnconfirmedError(0, "上传超时，请刷新文件清单核对是否已保存"));
+        xhr.abort();
+      }, 300_000);
+    }
+    xhr.onloadend = cleanup;
     xhr.open("PUT", `/api/batches/${encodeURIComponent(batchId)}/documents`);
     xhr.withCredentials = true;
     xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
     xhr.setRequestHeader("Content-Type", "application/pdf");
 
     xhr.upload.onprogress = (ev) => {
+      if (finished || signal.aborted) return;
+      watchProgress();
       if (!onProgress) return;
       if (ev.lengthComputable && ev.total > 0) {
         onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)), ev.loaded, ev.total);
@@ -111,6 +134,7 @@ export function uploadDocument(batchId, file, onProgress) {
     };
 
     xhr.onload = () => {
+      if (finished) return;
       if (!signal.aborted && xhr.status === 401) onSessionExpired?.();
       if (signal.aborted) return reject(signal.reason);
       const traceId = xhr.getResponseHeader("X-Trace-Id");
@@ -123,20 +147,32 @@ export function uploadDocument(batchId, file, onProgress) {
         }
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        if (typeof payload?.id !== "string" || !payload.id.trim() ||
+            !Number.isInteger(payload.page_count) || payload.page_count < 1) {
+          return reject(new UploadUnconfirmedError(xhr.status, "未收到完整的文件信息，请刷新文件清单核对是否已保存", traceId));
+        }
         if (onProgress) onProgress(100, file.size, file.size);
         resolve(payload);
       } else {
-        reject(new ApiError(xhr.status, extractErrorDetail(payload, xhr.status, traceId), traceId));
+        const Failure = xhr.status >= 500 || xhr.status === 0 || xhr.status === 408 ? UploadUnconfirmedError : ApiError;
+        reject(new Failure(xhr.status, extractErrorDetail(payload, xhr.status, traceId), traceId));
       }
     };
 
     xhr.onerror = () => {
-      reject(new ApiError(0, "上传连接中断，请重试"));
+      reject(new UploadUnconfirmedError(0, "上传连接中断，请刷新文件清单核对是否已保存"));
     };
     xhr.onabort = () => {
       reject(signal.reason || new ApiError(0, "已取消上传"));
     };
-    xhr.send(file);
+    signal.addEventListener("abort", abort, { once: true });
+    watchProgress();
+    try {
+      xhr.send(file);
+    } catch {
+      cleanup();
+      reject(new ApiError(0, "未能开始上传，请检查网络连接"));
+    }
   });
 }
 
@@ -159,9 +195,15 @@ export const seedDevCheckpointSet = (projectId, body = { locked: false, with_cei
   apiFetch("POST", `/api/dev/projects/${encodeURIComponent(projectId)}/seed-checkpoint-set`, body);
 
 // ---------- 项目、要点表与操作记录 ----------
+function createWithId(path, body) {
+  return apiFetch("POST", path, body, currentPageSignal(), {
+    validate: row => typeof row?.id === "string" && row.id.trim() !== "",
+  });
+}
+
 export const listProjects = () => apiFetch("GET", "/api/projects");
 export const getProject = (projectId, signal) => apiFetch("GET", `/api/projects/${encodeURIComponent(projectId)}`, undefined, signal);
-export const createProject = (body) => apiFetch("POST", "/api/projects", body);
+export const createProject = (body) => createWithId("/api/projects", body);
 export const listCheckpointSets = (projectId, signal) =>
   apiFetch("GET", `/api/projects/${encodeURIComponent(projectId)}/checkpoint-sets`, undefined, signal);
 export const listAuditLogs = (projectId, limit = 50, offset = 0, signal) =>
@@ -171,10 +213,14 @@ export const listAuditLogs = (projectId, limit = 50, offset = 0, signal) =>
 export const listBatches = (projectId, signal) =>
   apiFetch("GET", `/api/projects/${encodeURIComponent(projectId)}/batches`, undefined, signal);
 export const createBatch = (projectId, body) =>
-  apiFetch("POST", `/api/projects/${encodeURIComponent(projectId)}/batches`, body);
-export const sealBatch = (batchId) => apiFetch("POST", `/api/batches/${encodeURIComponent(batchId)}/seal`);
+  createWithId(`/api/projects/${encodeURIComponent(projectId)}/batches`, body);
+export const sealBatch = (batchId, documentIds) =>
+  apiFetch("POST", `/api/batches/${encodeURIComponent(batchId)}/seal`, { expected_document_ids: documentIds },
+    currentPageSignal(), { validate: row => row?.id === batchId && row.status === "sealed" });
 export const abortBatch = (batchId) => apiFetch("POST", `/api/batches/${encodeURIComponent(batchId)}/abort`);
-export const deleteDocument = (documentId) => apiFetch("DELETE", `/api/documents/${encodeURIComponent(documentId)}`);
+export const deleteDocument = (documentId) =>
+  apiFetch("DELETE", `/api/documents/${encodeURIComponent(documentId)}`, undefined, currentPageSignal(),
+    { validate: row => row?.id === documentId && row.deleted === true });
 export const getDocumentUrl = (documentId, signal) => apiFetch("GET", `/api/documents/${encodeURIComponent(documentId)}/url`, undefined, signal);
 export const listDocumentPages = (documentId, runId) =>
   apiFetch("GET", `/api/documents/${encodeURIComponent(documentId)}/pages?run_id=${encodeURIComponent(runId)}`);
@@ -223,7 +269,7 @@ export const copyCheckpointSetDraft = (setId, signal) =>
 export const getProjectOutline = (projectId, signal) =>
   apiFetch("GET", `${projectPath(projectId)}/outline`, undefined, signal);
 export const exportOutlineFile = (projectId, format, signal) =>
-  apiFetch("GET", `${projectPath(projectId)}/outline/export?format=${encodeURIComponent(format)}`, undefined, signal, format);
+  apiFetch("GET", `${projectPath(projectId)}/outline/export?format=${encodeURIComponent(format)}`, undefined, signal, { fileFormat: format });
 
 const proposalPath = id => `/api/addendum-proposals/${encodeURIComponent(id)}`;
 const changeJobPath = id => `/api/addendum-jobs/${encodeURIComponent(id)}`;

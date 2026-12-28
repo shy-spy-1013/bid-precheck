@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -193,6 +194,8 @@ class PdfDiskCache:
         sha256: str,
         storage_path: str,
         project_id: UUID | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
     ) -> Iterator[Path]:
         """获取本地 PDF 路径；并发缺页时仅下载一次，使用期间受引用计数保护不被淘汰。"""
         key = self._cache_key(tenant_id, document_id, sha256)
@@ -232,7 +235,15 @@ class PdfDiskCache:
                 break
 
             if wait_state is not None:
-                wait_state.event.wait()
+                if should_stop is None:
+                    wait_state.event.wait()
+                else:
+                    # 等待者取消时不能中断其他任务共用的下载。
+                    while not wait_state.event.wait(0.25):
+                        if should_stop():
+                            raise CancelledError()
+                    if should_stop():
+                        raise CancelledError()
                 if wait_state.error is not None:
                     raise wait_state.error
                 continue
@@ -242,8 +253,8 @@ class PdfDiskCache:
             try:
                 self.storage.download_file(storage_path, tmp_path)
                 tmp_path.chmod(0o600)
+                size = tmp_path.stat().st_size
                 os.replace(tmp_path, final_path)
-                size = final_path.stat().st_size
             except BaseException as exc:
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -260,9 +271,16 @@ class PdfDiskCache:
                 entry = _CacheEntry(path=final_path, size=size, last_used=now, refcount=1,
                                     project_id=my_state.project_id, delete_on_release=my_state.delete_on_release)
                 self._entries[key] = entry
-                self._inflight.pop(key, None)
-                my_state.event.set()
-                self._evict_locked(now)
+                try:
+                    self._evict_locked(now)
+                except BaseException as exc:
+                    # 尚未交给调用方，不能依赖 yield 后的 finally 归还引用。
+                    entry.refcount = 0
+                    my_state.error = exc
+                    raise
+                finally:
+                    self._inflight.pop(key, None)
+                    my_state.event.set()
                 acquired_entry = entry
 
         try:
@@ -325,13 +343,12 @@ class PdfDiskCache:
 
     def close(self) -> None:
         with self._mu:
-            if self._closed:
-                return
+            # 清理失败时保留待删条目，后续 close 仍可重试。
             self._closed = True
             idle = [k for k, e in self._entries.items() if e.refcount == 0]
             for k in idle:
-                entry = self._entries.pop(k)
-                entry.path.unlink(missing_ok=True)
+                self._entries[k].path.unlink(missing_ok=True)
+                del self._entries[k]
             self._release_if_idle_locked()
 
     def _release_if_idle_locked(self) -> None:

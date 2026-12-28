@@ -57,9 +57,8 @@ from bid_precheck.worker import (
 )
 
 from .conftest import login
-from .test_f3_worker import _create_sealed_batch, _drain, _new_project, _seed_checkpoint_set, worker_db
+from .test_f3_worker import _create_sealed_batch, _drain, _new_project, _seed_checkpoint_set
 from .test_f4_pdf_parser import _make_text_page
-from .test_m5_stage1_extract import stage_db
 
 DOC = uuid4()
 CP = dict(id=uuid4(), lineage_id=uuid4(), summary="营业执照须有效", severity="red", content_hash="a"*64)
@@ -405,7 +404,7 @@ def test_像素指纹与扫描页路由(tmp_path, settings):
         make_native_parse_handler(None, cache, settings)(ctx)
     for text in ["文字变化前", "文字变化后"]:
         seen = []
-        def respond(req):
+        def respond(req, seen=seen, text=text):
             seen.append(req)
             return json.dumps(dict(readable=True, extracted_text=text))
         model = FakeModelClient(settings, respond, prompt_tokens=4)

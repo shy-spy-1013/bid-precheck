@@ -132,7 +132,7 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
           ${sectionHeading("files", addendumBatches.length ? "招标文件与招标变更" : "招标文件")}
           ${sealedTender ? `<span class="pill green">已封存</span>` : `<span class="pill amber">待封存</span>`}
         </div>
-        ${renderBatchFiles([...tenderBatches, ...addendumBatches], purged)}
+        <div id="tenderFiles">${renderBatchFiles([...tenderBatches, ...addendumBatches], purged)}</div>
         ${!purged && !sealedTender ? `<div style="margin-top:12px"><div class="section-title" style="margin-top:0">继续上传并封存招标文件</div><div id="tenderResumeUploader"></div></div>` : ""}
       </div>`;
 
@@ -202,7 +202,7 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
       <div id="reviewVersion">${versionHtml}</div>
       <div class="form-row">
         <label class="lbl">2. 上传投标文件（PDF，可多份）</label>
-        ${renderBatchFiles(bidBatches, purged)}
+        <div id="bidFiles">${renderBatchFiles(bidBatches, purged)}</div>
         <div id="bidUploader"></div>
       </div>
 
@@ -321,35 +321,46 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
     });
   }
 
-  root.querySelectorAll("[data-preview-doc]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const docId = btn.getAttribute("data-preview-doc");
-      try {
-        const res = await getDocumentUrl(docId);
-        window.open(res.url, "_blank", "noopener");
-      } catch (err) {
-        if (err.name === "AbortError") return;
-        toast(err.detail || err.message || "获取临时预览链接失败");
-      }
+  function bindPreviews(host) {
+    host.querySelectorAll("[data-preview-doc]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const docId = btn.getAttribute("data-preview-doc");
+        try {
+          const res = await getDocumentUrl(docId, signal);
+          window.open(res.url, "_blank", "noopener");
+        } catch (err) {
+          if (err.name === "AbortError") return;
+          toast(err.detail || err.message || "获取临时预览链接失败");
+        }
+      });
     });
-  });
+  }
+  bindPreviews(root);
+
+  // 只更新对应的预览区，保留另一组上传进度、检查选项和原有的已封存文件。
+  function updateFiles(selector, groups, batch, documents) {
+    if (signal.aborted) return;
+    const host = root.querySelector(selector);
+    if (!host) return;
+    const list = groups.some(b => b.id === batch.id) ? groups : [...groups, batch];
+    host.innerHTML = renderBatchFiles(list.map(b => b.id === batch.id ? { ...b, documents } : b), purged);
+    bindPreviews(host);
+  }
 
   if (!project.is_drill && !purged && !sealedTender) {
     const tHost = root.querySelector("#tenderResumeUploader");
     if (tHost) {
-      let tBatchId = uploadingTender ? uploadingTender.id : null;
+      let batch = uploadingTender;
       mountPdfUploader(tHost, {
-        batchId: tBatchId,
+        batchId: batch?.id,
         initialDocs: uploadingTender ? uploadingTender.documents : [],
         hint: "补全招标文件 PDF，封存后即可准备要点表和发起检查。",
         sealLabel: "确认并封存招标文件",
         ensureBatch: async () => {
-          if (!tBatchId) {
-            const created = await createBatch(projectId, { batch_type: "tender_init" });
-            tBatchId = created.id;
-          }
-          return { batchId: tBatchId };
+          batch ??= await createBatch(projectId, { batch_type: "tender_init" });
+          return { batchId: batch.id };
         },
+        onChanged: docs => updateFiles("#tenderFiles", [...tenderBatches, ...addendumBatches], batch, docs),
         onSealed: async () => {
           toast("招标文件已封存");
           await renderProjectDetailPage(root, projectId, ctx, signal);
@@ -361,19 +372,17 @@ export async function renderProjectDetailPage(root, projectId, ctx, signal = cur
   if (!purged && !activeRun) {
     const bidHost = root.querySelector("#bidUploader");
     if (bidHost) {
-      let bidBatchId = uploadingBid ? uploadingBid.id : null;
+      let batch = uploadingBid;
       mountPdfUploader(bidHost, {
-        batchId: bidBatchId,
+        batchId: batch?.id,
         initialDocs: uploadingBid ? uploadingBid.documents : [],
         hint: "上传待检查的投标文件 PDF（只接受 PDF，单文件上限 500 MB）。",
         sealLabel: "封存这批投标文件",
         ensureBatch: async () => {
-          if (!bidBatchId) {
-            const created = await createBatch(projectId, { batch_type: "bid" });
-            bidBatchId = created.id;
-          }
-          return { batchId: bidBatchId };
+          batch ??= await createBatch(projectId, { batch_type: "bid" });
+          return { batchId: batch.id };
         },
+        onChanged: docs => updateFiles("#bidFiles", bidBatches, batch, docs),
         onSealed: async () => {
           toast("投标文件已封存，可以开始检查");
           await renderProjectDetailPage(root, projectId, ctx, signal);

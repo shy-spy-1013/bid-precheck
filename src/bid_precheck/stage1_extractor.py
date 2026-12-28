@@ -8,7 +8,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -542,10 +542,13 @@ class _SegmentRun:
         self.cost = Decimal(0)
         self.lock = Lock()
 
-    def check_stop(self):
+    def _stopped(self):
         with self.lock:
-            if self.should_stop():
-                raise ExtractionStopped
+            return self.should_stop()
+
+    def check_stop(self):
+        if self._stopped():
+            raise ExtractionStopped
 
     def charge(self, amount):
         with self.lock:
@@ -554,7 +557,7 @@ class _SegmentRun:
                 self.on_cost(amount)
 
     def call(self, system, prompt: str | _TenderPrompt, schema, purpose, *, max_tokens=None,
-             reasoning_effort=None, cache_key: str | None = None):
+             reasoning_effort=None, cache_key: str | None = None, failed: Event | None = None):
         self.check_stop()
         doc_ids = None
         if isinstance(prompt, _TenderPrompt):
@@ -563,10 +566,13 @@ class _SegmentRun:
             tenant_id=self.tenant_id, system_prompt=system, user_prompt=prompt,
             response_model=schema, purpose=purpose, max_tokens=max_tokens,
             reasoning_effort=reasoning_effort, cache_key=cache_key,
+            should_stop=lambda: (failed is not None and failed.is_set()) or self._stopped(),
         )
         try:
             with segment_doc_ids(doc_ids):
                 response = self.model_client.call(request)
+        except CancelledError:
+            raise ExtractionStopped from None
         except ModelOutputError as exc:
             self.charge(exc.cost_cny)
             self.check_stop()
@@ -599,10 +605,15 @@ class _SegmentRun:
                     if failed.is_set():
                         return  # 其他段已终止任务，不再发起重试或子段调用
                     try:
-                        out = self.call(system, content, schema, purpose, max_tokens=max_tokens, cache_key=cache_key)
+                        out = self.call(system, content, schema, purpose, max_tokens=max_tokens,
+                                        cache_key=cache_key, failed=failed)
                         # 拆段重试后，只能引用实际送入该次请求的页。
                         results.append(({p.key for p in part}, out))
                         break
+                    except ExtractionStopped:
+                        if failed.is_set():
+                            return  # 保留触发整组停止的原始异常。
+                        raise
                     except ModelOutputError:
                         if not recover:
                             raise

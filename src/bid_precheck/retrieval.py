@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import jieba
 from psycopg.pq import TransactionStatus
 
-from .llm_client import EmbeddingClient, FakeEmbeddingClient
+from .llm_client import EmbeddingClient, FakeEmbeddingClient, embed_texts
 
 TOKENIZER_VERSION = "jieba-v1"
 _WORDS = (
@@ -54,10 +54,11 @@ class PreparedChunk:
     model: str | None
 
 
-def prepare_page_chunks(*, tenant_id, extracted_text, embedding_client: EmbeddingClient | None = None):
+def prepare_page_chunks(*, tenant_id, extracted_text, embedding_client: EmbeddingClient | None = None,
+                        should_stop=None):
     texts = chunk_page_text(extracted_text or "")
     vectors = (
-        embedding_client.embed(texts, tenant_id=tenant_id)
+        embed_texts(embedding_client, texts, tenant_id=tenant_id, should_stop=should_stop)
         if texts and embedding_client else [None] * len(texts)
     )
     return [
